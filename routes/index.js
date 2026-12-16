@@ -24,6 +24,7 @@ const repairRoutes = require('../modules/repair/repair.routes');
 const imitationSaleRoutes = require('../modules/imitation-sale/imitation-sale.routes');
 const goldBarSaleRoutes = require('../modules/gold-bar-sale/gold-bar-sale.routes');
 const salesReturnRoutes = require('../modules/sales-return/salesReturn.routes');
+const cashFlowRoutes = require('../modules/cash-flow/cashFlow.routes');
 const { handleWebhook } = require('../modules/payment/razorpay.webhook');
 // Webhook endpoint (before JSON parsing middleware)
 router.post('/webhooks/razorpay', express.raw({ type: 'application/json' }), handleWebhook);
@@ -57,6 +58,7 @@ router.use('/repairs', repairRoutes);
 router.use('/imitation-sales', imitationSaleRoutes);
 router.use('/gold-bar-sales', goldBarSaleRoutes);
 router.use('/sales-returns', salesReturnRoutes);
+router.use('/cash-flow', cashFlowRoutes);
 
 // API info
 router.get('/', (req, res) => {

@@ -842,6 +842,7 @@ const createOrder = async (orderData) => {
         // Prepare totals
         let totalCash = 0;
         let totalCard = 0;
+        let totalAmex = 0;
         let totalUpi = 0;
         let totalBank = 0;
         let totalOnline = 0;
@@ -853,6 +854,9 @@ const createOrder = async (orderData) => {
             const amt = Number(payment.amount) || 0;
             if (payment.method === 'cash') {
                 totalCash += amt;
+            } else if (payment.method === 'amex') {
+                totalAmex += amt;
+                totalOnline += amt;
             } else if (payment.method === 'card') {
                 totalCard += amt;
                 totalOnline += amt;
@@ -1508,6 +1512,7 @@ const createOrder = async (orderData) => {
                 grandTotal: orderData.grandTotal || ((orderData.subTotal || orderData.subtotal || 0) + (orderData.totalGST || orderData.taxTotal || 0) - (orderData.discount || orderData.discountTotal || 0) + (orderData.roundOff || 0)) || 0,
                 cashPaid: totalCash,
                 cardPaid: totalCard,
+                amexPaid: totalAmex,
                 upiPaid: totalUpi + totalBank,
                 creditUsed: totalCredit + totalCreditMemo + totalSchemeRedemption,
                 status: 'completed',
@@ -2176,13 +2181,18 @@ const updateOrder = async (orderId, orderData) => {
 
         // Calculate new payments
         let totalCash = 0;
-        let totalOnline = 0;
+        let totalCard = 0;
+        let totalAmex = 0;
+        let totalUpi = 0;
         let totalCredit = 0;
 
         for (const payment of orderData.payments || []) {
-            if (payment.method === 'cash') totalCash += payment.amount;
-            else if (['card', 'upi', 'online', 'bank_transfer', 'neft_rtgs', 'neft', 'rtgs'].includes(payment.method)) totalOnline += payment.amount;
-            else if (payment.method === 'credit' || payment.method === 'udhar') totalCredit += payment.amount;
+            const amt = Number(payment.amount) || 0;
+            if (payment.method === 'cash') totalCash += amt;
+            else if (payment.method === 'amex') totalAmex += amt;
+            else if (payment.method === 'card') totalCard += amt;
+            else if (['upi', 'online', 'bank_transfer', 'neft_rtgs', 'neft', 'rtgs'].includes(payment.method)) totalUpi += amt;
+            else if (payment.method === 'credit' || payment.method === 'udhar') totalCredit += amt;
         }
 
         // Update the order details
@@ -2196,8 +2206,9 @@ const updateOrder = async (orderId, orderData) => {
                 discountTotal: orderData.discount || 0,
                 grandTotal: orderData.grandTotal || 0,
                 cashPaid: totalCash,
-                cardPaid: totalOnline,
-                upiPaid: 0,
+                cardPaid: totalCard,
+                amexPaid: totalAmex,
+                upiPaid: totalUpi,
                 creditUsed: totalCredit,
                 notes: orderData.notes,
                 items: {

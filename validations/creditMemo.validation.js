@@ -7,7 +7,7 @@ const createCreditMemoSchema = {
             'string.empty': 'Customer ID cannot be empty'
         }),
         originalAmount: Joi.number().min(0).optional(),
-        paymentMethod: Joi.string().valid('cash', 'card', 'upi', 'neft', 'rtgs', 'bank_transfer', 'neft_rtgs', 'exchange', 'gold_exchange').required().messages({
+        paymentMethod: Joi.string().valid('cash', 'card', 'amex', 'upi', 'neft', 'rtgs', 'bank_transfer', 'neft_rtgs', 'exchange', 'gold_exchange').required().messages({
             'any.required': 'Payment method is required',
             'any.only': 'Invalid payment method'
         }),
