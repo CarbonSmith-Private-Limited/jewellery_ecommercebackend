@@ -389,7 +389,7 @@ test('IST Midnight Boundary & All-Stores Admin Rollup (Including Imitation, Gold
     db.posOrders.push({ id: 'po-r1', orderNumber: 'R1', storeId: 'store-1', status: 'completed', cashPaid: 1000, cardPaid: 2000, amexPaid: 3000, upiPaid: 4000, grandTotal: 10000, createdAt: dtRoll });
     db.imitationSales.push({ id: 'im-1', orderNumber: 'IM-1', status: 'completed', paymentMode: 'amex', grandTotal: 1500, createdAt: dtRoll });
     db.goldBarSales.push({ id: 'gb-1', orderNumber: 'GB-1', status: 'completed', paymentMode: 'upi', grandTotal: 50000, createdAt: dtRoll });
-    db.schemeInstallments.push({ id: 'sc-1', status: 'paid', paymentMode: 'cash', amount: 5000, createdAt: dtRoll });
+    db.schemeInstallments.push({ id: 'sc-1', method: 'cash', amount: 5000, date: dtRoll });
 
     const allRollup = await cashFlowService.getCashFlowSummary({ allStores: true, date: '2026-12-27' });
     assert.equal(allRollup.inHandCash.cashSales, 1000);

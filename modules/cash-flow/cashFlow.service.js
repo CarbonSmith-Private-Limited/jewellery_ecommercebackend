@@ -117,8 +117,8 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
             select: { id: true, orderNumber: true, grandTotal: true, paymentMode: true, createdAt: true }
         }),
         prisma.schemeInstallment.findMany({
-            where: { status: 'paid', createdAt: { gte: bounds.startUtc, lte: bounds.endUtc } },
-            select: { id: true, amount: true, paymentMode: true, createdAt: true }
+            where: { date: { gte: bounds.startUtc, lte: bounds.endUtc } },
+            select: { id: true, amount: true, method: true, date: true }
         }),
         prisma.creditMemo.findMany({
             where: {
@@ -187,7 +187,7 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
 
     const imi = store ? { cash: 0, card: 0, amex: 0, upi: 0 } : addMiscMode(imitationSales, 'grandTotal', 'paymentMode');
     const gbar = store ? { cash: 0, card: 0, amex: 0, upi: 0 } : addMiscMode(goldBarSales, 'grandTotal', 'paymentMode');
-    const sch = store ? { cash: 0, card: 0, amex: 0, upi: 0 } : addMiscMode(schemeInstallments, 'amount', 'paymentMode');
+    const sch = store ? { cash: 0, card: 0, amex: 0, upi: 0 } : addMiscMode(schemeInstallments, 'amount', 'method');
 
     let memoCash = 0, memoCard = 0, memoAmex = 0, memoUpi = 0;
     let oldGoldWeight = 0, oldGoldPureWeight = 0, oldGoldValue = 0, oldGoldCount = 0;
@@ -720,13 +720,13 @@ const getSettlementReport = async (channel, { storeId, allStores = false, startD
                     orderBy: { createdAt: 'desc' }
                 }),
                 prisma.schemeInstallment.findMany({
-                    where: { status: 'paid', paymentMode: { in: miscModes }, createdAt: { gte: bounds.startUtc, lte: bounds.endUtc } },
-                    orderBy: { createdAt: 'desc' }
+                    where: { method: { in: miscModes }, date: { gte: bounds.startUtc, lte: bounds.endUtc } },
+                    orderBy: { date: 'desc' }
                 })
             ]);
             imiRows.forEach(r => transactions.push({ id: r.id, refNumber: r.orderNumber, source: 'IMITATION_SALE', customerName: 'Store Sale', customerPhone: '-', amount: round2(r.grandTotal), grandTotal: round2(r.grandTotal), createdAt: r.createdAt }));
             gbarRows.forEach(r => transactions.push({ id: r.id, refNumber: r.orderNumber, source: 'GOLD_BAR_SALE', customerName: 'Bullion Sale', customerPhone: '-', amount: round2(r.grandTotal), grandTotal: round2(r.grandTotal), createdAt: r.createdAt }));
-            schRows.forEach(r => transactions.push({ id: r.id, refNumber: r.id.slice(0, 8).toUpperCase(), source: 'SCHEME_INSTALLMENT', customerName: 'Scheme', customerPhone: '-', amount: round2(r.amount), grandTotal: round2(r.amount), createdAt: r.createdAt }));
+            schRows.forEach(r => transactions.push({ id: r.id, refNumber: r.id.slice(0, 8).toUpperCase(), source: 'SCHEME_INSTALLMENT', customerName: 'Scheme', customerPhone: '-', amount: round2(r.amount), grandTotal: round2(r.amount), createdAt: r.date || r.createdAt }));
         }
     }
 
