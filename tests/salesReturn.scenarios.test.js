@@ -1620,7 +1620,7 @@ test('Scenario 3, 10 & 16: Cross-Purity 22K Conversion (14K -> 22K & 22K -> 14K)
 
     // 2. Redeem 22K-locked memo downward on a 14K pendant (5g 14K needs 5*14/22 = 3.1818g of 22K hold!)
     const cart14k = await posOrderService.calculateCartPrice(
-        [{ productId: 'prod-14k', quantity: 1 }],
+        [{ sku: 'SKU-14K-PEND', quantity: 1 }],
         'CS-PUNE',
         null,
         [ret14k.creditMemo.memoId]
@@ -1717,4 +1717,97 @@ test('Scenario 7, 11 & 14: Pre-Verified Management OTP Flow, Invoice Discounts +
     const fetched = await salesReturnService.getReturnById(ret17.salesReturn.id);
     assert.equal(fetched.id, ret17.salesReturn.id);
     assert.equal(fetched.creditMemo.memoId, ret17.creditMemo.memoId);
+});
+
+test('Scenario 3, 10 & 16: Side-by-Side ADVANCE vs SALES_RETURN Redemption Parity (22K, 18K, 14K, 24K Exclusion, Split & Restore)', async () => {
+    // Seed a 24K coin product & 24K live rate to verify 24K exclusion parity
+    db.products.push({
+        id: 'prod-24k-coin', sku: 'SKU-24K-COIN', tagId: 'TAG-24K', name: '24K Gold Coin 5g',
+        stock: 5, status: 'active', internalState: 'AVAILABLE', gstRate: 3, wastage: 0,
+        makingCharges: 500, makingChargeType: 'fixed', discount: 0,
+        metalDetails: { metalType: 'Gold', purity: '24K', grossWeight: 5, netWeight: 5 }, stoneDetails: []
+    });
+    db.goldRates.push({ id: 'gr-24k', metal: 'gold', purity: '24K', ratePerGram: 8945, effectiveDate: new Date(), createdAt: new Date() });
+
+    const advParityMemo = {
+        id: 'cm-parity-adv', memoId: 'CS-CM-PAR-ADV', customerId: 'cust-1', storeId: 'store-pune',
+        memoCategory: 'ADVANCE', status: 'active', balance: 35000, originalAmount: 35000,
+        isRateLocked: true, referencePurity: '22K', lockedGoldRate: 7000,
+        lockedGrams: 5.0, remainingGrams: 5.0, lockedPureGrams: 4.5833, remainingPureGrams: 4.5833,
+        createdAt: new Date()
+    };
+    const retParityMemo = {
+        id: 'cm-parity-ret', memoId: 'CS-CM-PAR-RET', customerId: 'cust-1', storeId: 'store-pune',
+        memoCategory: 'SALES_RETURN', status: 'active', balance: 35000, originalAmount: 35000,
+        goldCreditBalance: 35000, diamondCreditBalance: 0, makingCreditBalance: 0, taxCreditBalance: 0,
+        redeemableOnGold: true, redeemableOnDiamond: true,
+        isRateLocked: true, referencePurity: '22K', lockedGoldRate: 7000,
+        lockedGrams: 5.0, remainingGrams: 5.0, lockedPureGrams: 4.5833, remainingPureGrams: 4.5833,
+        returnMetadata: { breakdown: { goldCreditAmount: 35000, diamondCreditAmount: 0, makingCreditAmount: 0, taxAdjustmentAmount: 0 } },
+        createdAt: new Date()
+    };
+    db.creditMemos.push(advParityMemo, retParityMemo);
+
+    const stripMemoId = (rl) => ({ ...rl, breakdown: (rl.breakdown || []).map(({ memoId, ...rest }) => rest) });
+
+    // 1. Parity on 22K 12g Necklace (partial lock 5g + excess 7g at today ₹8,200/g)
+    const adv22 = await posOrderService.calculateCartPrice([{ sku: 'SKU-NEW-22K', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-PAR-ADV']);
+    const ret22 = await posOrderService.calculateCartPrice([{ sku: 'SKU-NEW-22K', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-PAR-RET']);
+    assert.deepEqual(stripMemoId(ret22.items[0].calculatedPrice.rateLock), stripMemoId(adv22.items[0].calculatedPrice.rateLock));
+    assert.equal(ret22.items[0].calculatedPrice.rateUsed, adv22.items[0].calculatedPrice.rateUsed);
+    assert.equal(ret22.items[0].calculatedPrice.metalValue, adv22.items[0].calculatedPrice.metalValue);
+    assert.equal(ret22.summary.goldLock.memos[0].consumedRefGrams, adv22.summary.goldLock.memos[0].consumedRefGrams);
+    assert.equal(ret22.summary.goldLock.memos[0].consumedValue, adv22.summary.goldLock.memos[0].consumedValue);
+
+    // 2. Parity on 18K 6g Gold+Diamond Ring (22K -> 18K cross-purity conversion: 5g 22K covers 6g 18K -> 4.9091g 22K deducted)
+    const adv18 = await posOrderService.calculateCartPrice([{ sku: 'SKU-NEW-18K-GD-RING', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-PAR-ADV']);
+    const ret18 = await posOrderService.calculateCartPrice([{ sku: 'SKU-NEW-18K-GD-RING', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-PAR-RET']);
+    assert.deepEqual(stripMemoId(ret18.items[0].calculatedPrice.rateLock), stripMemoId(adv18.items[0].calculatedPrice.rateLock));
+    assert.equal(ret18.items[0].calculatedPrice.rateUsed, adv18.items[0].calculatedPrice.rateUsed);
+    assert.equal(ret18.summary.goldLock.memos[0].consumedRefGrams, adv18.summary.goldLock.memos[0].consumedRefGrams);
+    assert.equal(ret18.summary.goldLock.memos[0].remainingRefGrams, adv18.summary.goldLock.memos[0].remainingRefGrams);
+
+    // 3. Parity on 14K 5g Pendant (22K -> 14K cross-purity conversion: 3.1818g 22K deducted, 1.8182g left)
+    const adv14 = await posOrderService.calculateCartPrice([{ sku: 'SKU-14K-PEND', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-PAR-ADV']);
+    const ret14 = await posOrderService.calculateCartPrice([{ sku: 'SKU-14K-PEND', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-PAR-RET']);
+    assert.deepEqual(stripMemoId(ret14.items[0].calculatedPrice.rateLock), stripMemoId(adv14.items[0].calculatedPrice.rateLock));
+    assert.equal(ret14.items[0].calculatedPrice.rateUsed, adv14.items[0].calculatedPrice.rateUsed);
+    assert.equal(ret14.summary.goldLock.memos[0].consumedRefGrams, adv14.summary.goldLock.memos[0].consumedRefGrams);
+    assert.equal(ret14.summary.goldLock.memos[0].remainingRefGrams, adv14.summary.goldLock.memos[0].remainingRefGrams);
+
+    // 4. Parity on 24K Gold Coin: BOTH exclude 24K from gold rate lock
+    const adv24 = await posOrderService.calculateCartPrice([{ sku: 'SKU-24K-COIN', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-PAR-ADV']);
+    const ret24 = await posOrderService.calculateCartPrice([{ sku: 'SKU-24K-COIN', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-PAR-RET']);
+    assert.equal(adv24.items[0].calculatedPrice.rateLock.appliedProductGrams, 0);
+    assert.equal(ret24.items[0].calculatedPrice.rateLock.appliedProductGrams, 0);
+    assert.equal(adv24.items[0].calculatedPrice.rateUsed, 8945);
+    assert.equal(ret24.items[0].calculatedPrice.rateUsed, 8945);
+
+    // 5. Two-step split redemption of SALES_RETURN hold (14K pendant first -> remaining 1.8182g used on 2nd purchase -> cancelled & restored)
+    const ord1 = await posOrderService.createOrder({
+        shop_id: 'CS-PUNE', customerId: 'cust-1', billedBy: 'staff-1',
+        subTotal: 25000, taxTotal: 750, grandTotal: 25750, skipCreditMemoOtp: true,
+        items: [{ product: 'prod-14k', quantity: 1, price: 25750, totalAmount: 25750 }],
+        payments: [
+            {
+                method: 'credit_memo',
+                referenceId: 'CS-CM-PAR-RET',
+                amount: ret14.summary.goldLock.memos[0].consumedValue,
+                consumedRefGrams: ret14.summary.goldLock.memos[0].consumedRefGrams,
+                goldCreditUsed: ret14.summary.goldLock.memos[0].goldCreditUsed,
+                nonGoldCreditUsed: 0
+            },
+            { method: 'cash', amount: Number((25750 - ret14.summary.goldLock.memos[0].consumedValue).toFixed(2)) }
+        ]
+    });
+    const midRetMemo = db.creditMemos.find(m => m.id === 'cm-parity-ret');
+    assert.equal(midRetMemo.status, 'active');
+    assert.ok(Math.abs(midRetMemo.remainingGrams - 1.8182) < 0.001);
+
+    // Cancel ord1 -> full 5.0000g & ₹35,000 restored!
+    await posOrderService.reverseCreditMemoRedemptionsForOrder(ord1.id, 1);
+    const restoredRetMemo = db.creditMemos.find(m => m.id === 'cm-parity-ret');
+    assert.equal(restoredRetMemo.balance, 35000);
+    assert.equal(restoredRetMemo.remainingGrams, 5);
+    assert.equal(restoredRetMemo.status, 'active');
 });

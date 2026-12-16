@@ -83,6 +83,9 @@ model User {
   salesReturnsCreated    SalesReturn[] @relation("ReturnCreator")
   salesReturnsApproved   SalesReturn[] @relation("ReturnApprover")
   returnItemsInspected   SalesReturnItem[] @relation("ReturnInspector")
+  cashRegistersOpened    DailyCashRegister[] @relation("CashRegisterOpener")
+  cashRegistersClosed    DailyCashRegister[] @relation("CashRegisterCloser")
+  settlementsRecorded    SettlementRecord[]  @relation("SettlementSettler")
 }
 
 model Address {
@@ -281,6 +284,8 @@ model Store {
   repairs   Repair[]
   salesReturnsOriginal  SalesReturn[] @relation("ReturnOriginalStore")
   salesReturnsProcessed SalesReturn[] @relation("ReturnProcessedStore")
+  dailyCashRegisters    DailyCashRegister[]
+  settlementRecords     SettlementRecord[]
 }
 
 // ---------------------------------------------------------
@@ -321,6 +326,7 @@ model POSOrder {
   // Payment Types
   cashPaid   Decimal @default(0) @db.Decimal(20, 2)
   cardPaid   Decimal @default(0) @db.Decimal(20, 2)
+  amexPaid   Decimal @default(0) @db.Decimal(20, 2)
   upiPaid    Decimal @default(0) @db.Decimal(20, 2)
   creditUsed Decimal @default(0) @db.Decimal(20, 2)
 
@@ -715,8 +721,10 @@ model VendorLedger {
 model Expense {
   id            String   @id @default(uuid())
   storeId       String
-  category      String // salary, rent, utility, misc
+  category      String // salary, rent, utility, misc, tea_snacks, packaging, courier, repair_vendor
   amount        Decimal  @db.Decimal(20, 2)
+  paymentMethod String   @default("cash") // cash, upi, bank, card
+  referenceNo   String?
   date          DateTime @db.Date
   notes         String?
   performedById String
@@ -1092,4 +1100,58 @@ model ReturnPolicyConfig {
   updatedById              String?
   createdAt                DateTime @default(now())
   updatedAt                DateTime @updatedAt
+}
+
+// ---------------------------------------------------------
+// CASH FLOW & DAILY SETTLEMENTS
+// ---------------------------------------------------------
+
+model DailyCashRegister {
+  id                 String    @id @default(uuid())
+  storeId            String
+  businessDate       DateTime  @db.Date
+  openingCash        Decimal   @default(0) @db.Decimal(20, 2)
+  openingNotes       String?
+  openedById         String
+  openedAt           DateTime  @default(now())
+  expectedCashInHand Decimal?  @db.Decimal(20, 2)
+  actualCashCounted  Decimal?  @db.Decimal(20, 2)
+  cashDroppedToSafe  Decimal   @default(0) @db.Decimal(20, 2)
+  cashVariance       Decimal?  @db.Decimal(20, 2)
+  closingCash        Decimal?  @db.Decimal(20, 2)
+  closingNotes       String?
+  denominations      Json?
+  status             String    @default("OPEN") // OPEN, CLOSED
+  closedById         String?
+  closedAt           DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  store    Store @relation(fields: [storeId], references: [id])
+  openedBy User  @relation("CashRegisterOpener", fields: [openedById], references: [id])
+  closedBy User? @relation("CashRegisterCloser", fields: [closedById], references: [id])
+
+  @@unique([storeId, businessDate])
+  @@index([storeId, businessDate])
+}
+
+model SettlementRecord {
+  id               String   @id @default(uuid())
+  storeId          String
+  settlementDate   DateTime @db.Date
+  channel          String   // CARD, UPI, AMEX, OLD_GOLD
+  grossAmount      Decimal  @db.Decimal(20, 2)
+  mdrFee           Decimal  @default(0) @db.Decimal(20, 2)
+  netSettledAmount Decimal  @db.Decimal(20, 2)
+  referenceNo      String?
+  status           String   @default("SETTLED") // PENDING, SETTLED
+  notes            String?
+  settledById      String
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  store     Store @relation(fields: [storeId], references: [id])
+  settledBy User  @relation("SettlementSettler", fields: [settledById], references: [id])
+
+  @@index([storeId, settlementDate, channel])
 }
