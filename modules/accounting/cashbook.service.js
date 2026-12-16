@@ -62,10 +62,9 @@ const updateCashbookOnEventPrisma = async (shop_id, amount, paymentMethod, sourc
     }
 
     let actualStoreId = shop_id;
-    // Basic UUID regex check
-    const isUUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(shop_id);
+    const isUUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(String(shop_id || ''));
     if (!isUUID) {
-        const store = await db.store.findUnique({ where: { shop_id: shop_id } });
+        const store = await db.store.findFirst({ where: { OR: [{ id: shop_id }, { shop_id: shop_id }] } });
         if (store) actualStoreId = store.id;
         else throw new Error(`Store not found for shop_id: ${shop_id}`);
     }
@@ -82,7 +81,59 @@ const updateCashbookOnEventPrisma = async (shop_id, amount, paymentMethod, sourc
     });
 };
 
+const closeDay = async (shop_id, date, performedById, payload = {}) => {
+    let actualStoreId = shop_id;
+    const isUUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(String(shop_id || ''));
+    if (!isUUID) {
+        const store = await prisma.store.findUnique({ where: { shop_id: shop_id } });
+        if (!store) throw new Error(`Store not found for shop_id: ${shop_id}`);
+        actualStoreId = store.id;
+    }
+
+    const dayStr = (date ? new Date(date) : new Date()).toISOString().split('T')[0];
+    const businessDate = new Date(`${dayStr}T00:00:00.000Z`);
+    const summary = await getCashbookByDate(actualStoreId, dayStr);
+    const expectedCash = Number(summary.summary?.netBalance || 0);
+    const actualCounted = payload.actualCashCounted !== undefined ? Number(payload.actualCashCounted) : expectedCash;
+    const cashDropped = Number(payload.cashDroppedToSafe || 0);
+    const closingCash = Number(Math.max(0, actualCounted - cashDropped).toFixed(2));
+    const variance = Number((actualCounted - expectedCash).toFixed(2));
+
+    return await prisma.dailyCashRegister.upsert({
+        where: { storeId_businessDate: { storeId: actualStoreId, businessDate } },
+        create: {
+            storeId: actualStoreId,
+            businessDate,
+            openingCash: 0,
+            openedById: performedById,
+            expectedCashInHand: expectedCash,
+            actualCashCounted: actualCounted,
+            cashDroppedToSafe: cashDropped,
+            cashVariance: variance,
+            closingCash,
+            closingNotes: payload.closingNotes || 'Closed via Cashbook',
+            denominations: payload.denominations || null,
+            status: 'CLOSED',
+            closedById: performedById,
+            closedAt: new Date()
+        },
+        update: {
+            expectedCashInHand: expectedCash,
+            actualCashCounted: actualCounted,
+            cashDroppedToSafe: cashDropped,
+            cashVariance: variance,
+            closingCash,
+            closingNotes: payload.closingNotes || 'Closed via Cashbook',
+            denominations: payload.denominations || null,
+            status: 'CLOSED',
+            closedById: performedById,
+            closedAt: new Date()
+        }
+    });
+};
+
 module.exports = {
     getCashbookByDate,
-    updateCashbookOnEventPrisma
+    updateCashbookOnEventPrisma,
+    closeDay
 };
