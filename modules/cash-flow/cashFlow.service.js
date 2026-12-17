@@ -106,8 +106,8 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
         orderBy: { createdAt: 'desc' }
     });
 
-    // 3. Imitation Sales & Gold Bar Sales (filtered by staff/store if store selected via Cashbook/store, or global if store-agnostic)
-    const [imitationSales, goldBarSales, schemeInstallments, creditMemos] = await Promise.all([
+    // 3. Imitation Sales, Gold Bar Sales, Scheme Installments (per-store via scheme.shopId!), Credit Memos, Udhar Payments & Online Paid Orders
+    const [imitationSales, goldBarSales, schemeInstallments, creditMemos, udharPayments, onlineOrders] = await Promise.all([
         prisma.imitationSale.findMany({
             where: { status: { not: 'cancelled' }, createdAt: { gte: bounds.startUtc, lte: bounds.endUtc } },
             select: { id: true, orderNumber: true, grandTotal: true, paymentMode: true, createdAt: true }
@@ -117,7 +117,10 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
             select: { id: true, orderNumber: true, grandTotal: true, paymentMode: true, createdAt: true }
         }),
         prisma.schemeInstallment.findMany({
-            where: { date: { gte: bounds.startUtc, lte: bounds.endUtc } },
+            where: {
+                ...(store ? { scheme: { shopId: { in: [store.shop_id, store.id] } } } : {}),
+                date: { gte: bounds.startUtc, lte: bounds.endUtc }
+            },
             select: { id: true, amount: true, method: true, date: true }
         }),
         prisma.creditMemo.findMany({
@@ -129,7 +132,23 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
             },
             include: { customer: { select: { name: true, phone: true } } },
             orderBy: { createdAt: 'desc' }
-        })
+        }),
+        !store && prisma.customerLedger
+            ? prisma.customerLedger.findMany({
+                where: { type: 'credit', transactionType: 'payment', createdAt: { gte: bounds.startUtc, lte: bounds.endUtc } },
+                select: { id: true, amount: true, paymentMethod: true, createdAt: true }
+            })
+            : Promise.resolve([]),
+        !store && prisma.order
+            ? prisma.order.findMany({
+                where: {
+                    orderStatus: { not: 'cancelled' },
+                    paymentStatus: { in: ['completed', 'paid', 'COMPLETED', 'PAID'] },
+                    createdAt: { gte: bounds.startUtc, lte: bounds.endUtc }
+                },
+                select: { id: true, orderNumber: true, grandTotal: true, paymentMethod: true, createdAt: true }
+            })
+            : Promise.resolve([])
     ]);
 
     // 4. Expenses & Manual Cashbook Entries
@@ -187,7 +206,9 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
 
     const imi = store ? { cash: 0, card: 0, amex: 0, upi: 0 } : addMiscMode(imitationSales, 'grandTotal', 'paymentMode');
     const gbar = store ? { cash: 0, card: 0, amex: 0, upi: 0 } : addMiscMode(goldBarSales, 'grandTotal', 'paymentMode');
-    const sch = store ? { cash: 0, card: 0, amex: 0, upi: 0 } : addMiscMode(schemeInstallments, 'amount', 'method');
+    const sch = addMiscMode(schemeInstallments, 'amount', 'method');
+    const udhar = store ? { cash: 0, card: 0, amex: 0, upi: 0 } : addMiscMode(udharPayments, 'amount', 'paymentMethod');
+    const online = store ? { cash: 0, card: 0, amex: 0, upi: 0 } : addMiscMode(onlineOrders, 'grandTotal', 'paymentMethod');
 
     let memoCash = 0, memoCard = 0, memoAmex = 0, memoUpi = 0;
     let oldGoldWeight = 0, oldGoldPureWeight = 0, oldGoldValue = 0, oldGoldCount = 0;
@@ -229,14 +250,14 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
         else nonCashExpenses += amt;
     }
 
-    const totalCashInflows = round2(posCash + imi.cash + gbar.cash + sch.cash + memoCash + manualCashIn);
+    const totalCashInflows = round2(posCash + imi.cash + gbar.cash + sch.cash + memoCash + udhar.cash + online.cash + manualCashIn);
     const totalCashOutflows = round2(cashExpenses + manualCashOut);
     const openingCash = Number(register?.openingCash ?? suggestedOpeningCash ?? 0);
     const expectedCashInHand = round2(openingCash + totalCashInflows - totalCashOutflows);
 
-    const cardGross = round2(posCard + imi.card + gbar.card + sch.card + memoCard);
-    const upiGross = round2(posUpi + imi.upi + gbar.upi + sch.upi + memoUpi);
-    const amexGross = round2(posAmex + imi.amex + gbar.amex + sch.amex + memoAmex);
+    const cardGross = round2(posCard + imi.card + gbar.card + sch.card + memoCard + udhar.card + online.card);
+    const upiGross = round2(posUpi + imi.upi + gbar.upi + sch.upi + memoUpi + udhar.upi + online.upi);
+    const amexGross = round2(posAmex + imi.amex + gbar.amex + sch.amex + memoAmex + udhar.amex + online.amex);
     const oldGoldGross = round2(oldGoldValue);
 
     const sumSettled = (ch) => {
@@ -273,7 +294,7 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
         inHandCash: {
             openingCash: round2(openingCash),
             cashSales: round2(posCash),
-            otherCashInflows: round2(imi.cash + gbar.cash + sch.cash + memoCash + manualCashIn),
+            otherCashInflows: round2(imi.cash + gbar.cash + sch.cash + memoCash + udhar.cash + online.cash + manualCashIn),
             totalCashInflows,
             cashExpenses: round2(cashExpenses),
             manualCashOut: round2(manualCashOut),
@@ -708,9 +729,20 @@ const getSettlementReport = async (channel, { storeId, allStores = false, startD
             });
         }
 
+        const miscModes = ch === 'CARD' ? ['card'] : ch === 'AMEX' ? ['amex'] : ['upi', 'neft', 'rtgs', 'bank_transfer', 'neft_rtgs', 'razorpay', 'online'];
+        const schRows = await prisma.schemeInstallment.findMany({
+            where: {
+                ...(store ? { scheme: { shopId: { in: [store.shop_id, store.id] } } } : {}),
+                method: { in: miscModes },
+                date: { gte: bounds.startUtc, lte: bounds.endUtc }
+            },
+            orderBy: { date: 'desc' }
+        });
+        schRows.forEach(r => transactions.push({ id: r.id, refNumber: r.id.slice(0, 8).toUpperCase(), source: 'SCHEME_INSTALLMENT', customerName: 'Scheme', customerPhone: '-', amount: round2(r.amount), grandTotal: round2(r.amount), createdAt: r.date || r.createdAt }));
+
         if (!store) {
-            const miscModes = ch === 'CARD' ? ['card'] : ch === 'AMEX' ? ['amex'] : ['upi', 'neft', 'rtgs', 'bank_transfer', 'neft_rtgs', 'razorpay', 'online'];
-            const [imiRows, gbarRows, schRows] = await Promise.all([
+            const onlineMethodFilter = ch === 'CARD' ? ['card', 'CARD'] : ch === 'AMEX' ? ['amex', 'AMEX'] : ['upi', 'neft', 'rtgs', 'bank_transfer', 'neft_rtgs', 'razorpay', 'online', 'RAZORPAY', 'ONLINE', 'UPI'];
+            const [imiRows, gbarRows, udharRows, onlineRows] = await Promise.all([
                 prisma.imitationSale.findMany({
                     where: { status: { not: 'cancelled' }, paymentMode: { in: miscModes }, createdAt: { gte: bounds.startUtc, lte: bounds.endUtc } },
                     orderBy: { createdAt: 'desc' }
@@ -719,14 +751,30 @@ const getSettlementReport = async (channel, { storeId, allStores = false, startD
                     where: { status: { not: 'cancelled' }, paymentMode: { in: miscModes }, createdAt: { gte: bounds.startUtc, lte: bounds.endUtc } },
                     orderBy: { createdAt: 'desc' }
                 }),
-                prisma.schemeInstallment.findMany({
-                    where: { method: { in: miscModes }, date: { gte: bounds.startUtc, lte: bounds.endUtc } },
-                    orderBy: { date: 'desc' }
-                })
+                prisma.customerLedger
+                    ? prisma.customerLedger.findMany({
+                        where: { type: 'credit', transactionType: 'payment', paymentMethod: { in: miscModes }, createdAt: { gte: bounds.startUtc, lte: bounds.endUtc } },
+                        include: { customer: { select: { name: true, phone: true } } },
+                        orderBy: { createdAt: 'desc' }
+                    })
+                    : Promise.resolve([]),
+                prisma.order
+                    ? prisma.order.findMany({
+                        where: {
+                            orderStatus: { not: 'cancelled' },
+                            paymentStatus: { in: ['completed', 'paid', 'COMPLETED', 'PAID'] },
+                            paymentMethod: { in: onlineMethodFilter },
+                            createdAt: { gte: bounds.startUtc, lte: bounds.endUtc }
+                        },
+                        include: { user: { select: { name: true, phone: true } } },
+                        orderBy: { createdAt: 'desc' }
+                    })
+                    : Promise.resolve([])
             ]);
             imiRows.forEach(r => transactions.push({ id: r.id, refNumber: r.orderNumber, source: 'IMITATION_SALE', customerName: 'Store Sale', customerPhone: '-', amount: round2(r.grandTotal), grandTotal: round2(r.grandTotal), createdAt: r.createdAt }));
             gbarRows.forEach(r => transactions.push({ id: r.id, refNumber: r.orderNumber, source: 'GOLD_BAR_SALE', customerName: 'Bullion Sale', customerPhone: '-', amount: round2(r.grandTotal), grandTotal: round2(r.grandTotal), createdAt: r.createdAt }));
-            schRows.forEach(r => transactions.push({ id: r.id, refNumber: r.id.slice(0, 8).toUpperCase(), source: 'SCHEME_INSTALLMENT', customerName: 'Scheme', customerPhone: '-', amount: round2(r.amount), grandTotal: round2(r.amount), createdAt: r.date || r.createdAt }));
+            udharRows.forEach(r => transactions.push({ id: r.id, refNumber: r.id.slice(0, 8).toUpperCase(), source: 'UDHAR_PAYMENT', customerName: r.customer?.name || 'Customer', customerPhone: r.customer?.phone || '-', amount: round2(r.amount), grandTotal: round2(r.amount), createdAt: r.createdAt }));
+            onlineRows.forEach(r => transactions.push({ id: r.id, refNumber: r.orderNumber, source: 'ONLINE_ORDER', customerName: r.user?.name || 'Online Customer', customerPhone: r.user?.phone || '-', amount: round2(r.grandTotal), grandTotal: round2(r.grandTotal), createdAt: r.createdAt }));
         }
     }
 
