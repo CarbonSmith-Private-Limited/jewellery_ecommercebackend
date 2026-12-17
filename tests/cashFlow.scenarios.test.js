@@ -16,6 +16,8 @@ function createCashFlowMemoryDB() {
         goldBarSales: [],
         schemeInstallments: [],
         creditMemos: [],
+        customerLedgers: [],
+        orders: [],
         expenses: [],
         cashbooks: [],
         settlements: [],
@@ -28,6 +30,11 @@ function createCashFlowMemoryDB() {
             if (v === undefined) continue;
             if (k === 'OR') {
                 if (!v.some(sub => matchWhere(row, sub))) return false;
+                continue;
+            }
+            if (k === 'scheme') {
+                const sShop = row.schemeShopId || 'CS-PUNE';
+                if (v.shopId && !matchWhere({ shopId: sShop }, { shopId: v.shopId })) return false;
                 continue;
             }
             if (k === 'storeId_businessDate') {
@@ -69,6 +76,7 @@ function createCashFlowMemoryDB() {
                 if (orderBy?.businessDate === 'desc') list.sort((a, b) => new Date(b.businessDate) - new Date(a.businessDate));
                 return list[0] || null;
             },
+            findMany: async ({ where } = {}) => db.registers.filter(r => matchWhere(r, where)),
             create: async ({ data }) => {
                 const row = { id: `reg-${++db.seq}`, createdAt: new Date(), updatedAt: new Date(), ...data };
                 db.registers.push(row);
@@ -101,6 +109,12 @@ function createCashFlowMemoryDB() {
         },
         creditMemo: {
             findMany: async ({ where } = {}) => db.creditMemos.filter(m => matchWhere(m, where))
+        },
+        customerLedger: {
+            findMany: async ({ where } = {}) => db.customerLedgers.filter(l => matchWhere(l, where))
+        },
+        order: {
+            findMany: async ({ where } = {}) => db.orders.filter(o => matchWhere(o, where))
         },
         expense: {
             findMany: async ({ where } = {}) => db.expenses.filter(e => matchWhere(e, where)),
@@ -477,4 +491,84 @@ test('Controller Dispatch & Validation Contracts: HTTP Layer & Amex CreditMemo S
     for (const key of ['openCashRegister', 'closeCashRegister', 'reopenCashRegister', 'createExpense', 'cashMovement', 'recordSettlement']) {
         assert.ok(cfValSrc.includes(key), `Missing schema: ${key}`);
     }
+});
+
+test('Auto-Fetch Completeness: Per-Store Scheme Installments, Customer Udhar Payments & Paid Online Orders', async () => {
+    const dt = new Date('2026-12-31T08:00:00.000Z');
+    db.schemeInstallments.push(
+        { id: 'sc-pune-1', schemeShopId: 'CS-PUNE', method: 'cash', amount: 3000, date: dt },
+        { id: 'sc-pune-2', schemeShopId: 'CS-PUNE', method: 'upi', amount: 7000, date: dt },
+        { id: 'sc-mum-1', schemeShopId: 'CS-MUM', method: 'cash', amount: 9000, date: dt }
+    );
+    db.customerLedgers.push(
+        { id: 'cl-1', type: 'credit', transactionType: 'payment', paymentMethod: 'cash', amount: 4500, createdAt: dt },
+        { id: 'cl-2', type: 'credit', transactionType: 'payment', paymentMethod: 'card', amount: 8500, createdAt: dt }
+    );
+    db.orders.push(
+        { id: 'ord-rzp-1', orderNumber: 'ORD-WEB-1', orderStatus: 'delivered', paymentStatus: 'COMPLETED', paymentMethod: 'RAZORPAY', grandTotal: 55000, createdAt: dt },
+        { id: 'ord-canc-1', orderNumber: 'ORD-WEB-2', orderStatus: 'cancelled', paymentStatus: 'COMPLETED', paymentMethod: 'RAZORPAY', grandTotal: 99999, createdAt: dt }
+    );
+
+    // 1. Single-store POS summary (CS-PUNE) automatically includes Pune's scheme installments (3k cash, 7k upi) & excludes Mumbai's!
+    const puneSum = await cashFlowService.getCashFlowSummary({ storeId: 'CS-PUNE', date: '2026-12-31' });
+    assert.equal(puneSum.inHandCash.otherCashInflows, 3000);
+    assert.equal(puneSum.settlements.upi.grossAmount, 7000);
+
+    // 2. All-Stores Admin summary automatically includes Schemes (12k cash + 7k upi) + Udhar (4.5k cash + 8.5k card) + Paid Online Razorpay (55k upi)!
+    const allSum = await cashFlowService.getCashFlowSummary({ allStores: true, date: '2026-12-31' });
+    assert.equal(allSum.inHandCash.otherCashInflows, 16500); // 3000 + 9000 + 4500
+    assert.equal(allSum.settlements.card.grossAmount, 8500);
+    assert.equal(allSum.settlements.upi.grossAmount, 62000); // 7000 + 55000
+
+    const upiDrill = await cashFlowService.getSettlementReport('UPI', { allStores: true, startDate: '2026-12-31', endDate: '2026-12-31' });
+    assert.ok(upiDrill.transactions.some(t => t.source === 'ONLINE_ORDER' && t.refNumber === 'ORD-WEB-1' && t.amount === 55000));
+});
+
+test('Cash Flow Report Generation: Daily-wise, Month-wise & Date-Range-wise with Day-by-Day Breakdown', async () => {
+    // 1. Daily-wise report for CS-PUNE on 2026-12-15
+    const daily = await cashFlowService.getCashFlowReport({ storeId: 'CS-PUNE', mode: 'daily', date: '2026-12-15' });
+    assert.equal(daily.reportMeta.mode, 'daily');
+    assert.equal(daily.reportMeta.startDate, '2026-12-15');
+    assert.equal(daily.reportMeta.endDate, '2026-12-15');
+    assert.equal(daily.dailyBreakdown.length, 1);
+    assert.equal(daily.dailyBreakdown[0].date, '2026-12-15');
+    assert.equal(daily.dailyBreakdown[0].cashSales, daily.inHandCash.cashSales);
+    assert.equal(daily.dailyBreakdown[0].cardGross, daily.settlements.card.grossAmount);
+    assert.equal(daily.dailyBreakdown[0].amexGross, daily.settlements.amex.grossAmount);
+
+    // 2. Month-wise report for 2026-12 (31 days, dec 15 + dec 31 bucketed on their exact dates)
+    const monthly = await cashFlowService.getCashFlowReport({ allStores: true, mode: 'monthly', month: '2026-12' });
+    assert.equal(monthly.reportMeta.mode, 'monthly');
+    assert.equal(monthly.reportMeta.startDate, '2026-12-01');
+    assert.equal(monthly.reportMeta.endDate, '2026-12-31');
+    assert.equal(monthly.dailyBreakdown.length, 31);
+    const dec31 = monthly.dailyBreakdown.find(d => d.date === '2026-12-31');
+    assert.equal(dec31.otherCashInflows, 16500);
+    assert.equal(dec31.upiGross, 62000);
+    const sumDailyCard = Number(monthly.dailyBreakdown.reduce((s, d) => s + d.cardGross, 0).toFixed(2));
+    assert.equal(sumDailyCard, monthly.settlements.card.grossAmount);
+
+    // 3. Date-Range-wise report (2026-12-10 to 2026-12-16 -> 7 days)
+    const range = await cashFlowService.getCashFlowReport({ allStores: true, mode: 'range', startDate: '2026-12-10', endDate: '2026-12-16' });
+    assert.equal(range.reportMeta.mode, 'range');
+    assert.equal(range.dailyBreakdown.length, 7);
+
+    // 4. Leap-year vs non-leap February month lengths
+    const feb2024 = await cashFlowService.getCashFlowReport({ allStores: true, mode: 'monthly', month: '2024-02' });
+    assert.equal(feb2024.reportMeta.endDate, '2024-02-29');
+    assert.equal(feb2024.dailyBreakdown.length, 29);
+
+    const feb2026 = await cashFlowService.getCashFlowReport({ allStores: true, mode: 'monthly', month: '2026-02' });
+    assert.equal(feb2026.reportMeta.endDate, '2026-02-28');
+    assert.equal(feb2026.dailyBreakdown.length, 28);
+
+    // 5. Multi-day openingCash accuracy for single store & all-stores
+    const rangeWithOpen = await cashFlowService.getCashFlowReport({ storeId: 'CS-PUNE', mode: 'range', startDate: '2026-12-15', endDate: '2026-12-16' });
+    assert.equal(rangeWithOpen.inHandCash.openingCash, 10000);
+    assert.equal(rangeWithOpen.dailyBreakdown[0].openingCash, 10000);
+
+    // 6. Validation guards: startDate > endDate, invalid month format, and >366 days range
+    await assert.rejects(() => cashFlowService.getCashFlowReport({ mode: 'range', startDate: '2026-12-20', endDate: '2026-12-10' }), /cannot be after/);
+    await assert.rejects(() => cashFlowService.getCashFlowReport({ mode: 'monthly', month: '2026-13-01' }), /Invalid month format/);
+    await assert.rejects(() => cashFlowService.getCashFlowReport({ mode: 'range', startDate: '2025-01-01', endDate: '2026-12-31' }), /cannot exceed 366 days/);
 });

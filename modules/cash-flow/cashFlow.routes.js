@@ -9,8 +9,9 @@ const { PERMISSIONS } = require('../../utils/constants');
 
 router.use(authenticate);
 
-// Live Cash Flow Summary (Opening, In-Hand Cash, Closing, Expenses, Card/UPI/Amex/Old Gold)
+// Live Cash Flow Summary & Downloadable Report (Daily / Monthly / Date Range)
 router.get('/summary', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.VIEW_STORE_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS]), controller.getSummary);
+router.get('/report', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.VIEW_STORE_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS]), controller.getReport);
 
 // Cash Opening, Closing & Reopen
 router.post('/open', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS]), validate(validation.openCashRegister), controller.openRegister);
