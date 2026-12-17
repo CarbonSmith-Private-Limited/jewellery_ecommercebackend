@@ -15,6 +15,21 @@ const getSummary = asyncHandler(async (req, res) => {
     ApiResponse.success(data, 'Cash flow summary fetched').send(res);
 });
 
+const getReport = asyncHandler(async (req, res) => {
+    const storeId = req.query.storeId || req.headers['x-shop-id'] || null;
+    const allStores = req.query.allStores === 'true';
+    const data = await cashFlowService.getCashFlowReport({
+        storeId,
+        allStores,
+        mode: req.query.mode || 'range',
+        date: req.query.date,
+        month: req.query.month,
+        startDate: req.query.startDate,
+        endDate: req.query.endDate
+    });
+    ApiResponse.success(data, 'Cash flow report generated').send(res);
+});
+
 const openRegister = asyncHandler(async (req, res) => {
     const headerShopId = req.headers['x-shop-id'] || null;
     const reg = await cashFlowService.openCashRegister(req.body, req.user, headerShopId);
@@ -70,6 +85,7 @@ const recordSettlement = asyncHandler(async (req, res) => {
 
 module.exports = {
     getSummary,
+    getReport,
     openRegister,
     closeRegister,
     reopenRegister,

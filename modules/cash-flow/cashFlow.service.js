@@ -43,10 +43,52 @@ const requireStore = async (db, shopOrUuid) => {
     return store;
 };
 
+const resolveReportDateRange = ({ mode = 'range', date, month, startDate, endDate }) => {
+    const m = String(mode || 'range').toLowerCase();
+    if (m === 'daily') {
+        const s = (date || startDate || getISTDateStr()).slice(0, 10);
+        return { mode: 'daily', startDate: s, endDate: s, label: s };
+    }
+    if (m === 'monthly') {
+        const ym = String(month || (date || startDate || getISTDateStr()).slice(0, 7)).trim();
+        if (!/^\d{4}-\d{2}$/.test(ym)) {
+            throw ApiError.badRequest('Invalid month format. Expected YYYY-MM.');
+        }
+        const [y, mo] = ym.split('-').map(Number);
+        if (mo < 1 || mo > 12) {
+            throw ApiError.badRequest('Invalid month format. Expected YYYY-MM.');
+        }
+        const lastDay = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+        const s = `${ym}-01`;
+        const e = `${ym}-${String(lastDay).padStart(2, '0')}`;
+        return { mode: 'monthly', startDate: s, endDate: e, month: ym, label: ym };
+    }
+    const s = (startDate || date || getISTDateStr()).slice(0, 10);
+    const e = (endDate || s).slice(0, 10);
+    if (s > e) {
+        throw ApiError.badRequest('startDate cannot be after endDate.');
+    }
+    return { mode: 'range', startDate: s, endDate: e, label: s === e ? s : `${s}_to_${e}` };
+};
+
+const enumerateDateStrings = (startStr, endStr) => {
+    const startMs = new Date(`${startStr}T00:00:00.000Z`).getTime();
+    const endMs = new Date(`${endStr}T00:00:00.000Z`).getTime();
+    const days = Math.round((endMs - startMs) / 86400000);
+    if (days > 366) {
+        throw ApiError.badRequest('Report range cannot exceed 366 days.');
+    }
+    const out = [];
+    for (let i = 0; i <= days; i++) {
+        out.push(new Date(startMs + i * 86400000).toISOString().slice(0, 10));
+    }
+    return out;
+};
+
 /**
  * Compute live Cash In-Hand, Opening/Closing Register, Expenses & Channel Settlements
  */
-const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate, endDate }) => {
+const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate, endDate, includeDailyBreakdown = false }) => {
     const bounds = getISTDateBounds(startDate || date, endDate || date);
     const isSingleDay = bounds.startStr === bounds.endStr;
 
@@ -59,7 +101,7 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
     const storeFilter = store ? { storeId: store.id } : {};
     const shopIdFilter = store ? { shopId: { in: [store.shop_id, store.id] } } : {};
 
-    // 1. Opening / Closing Register Status (single-day store register + previous closing carry-forward)
+    // 1. Opening / Closing Register Status (single-day store register + carry-forward opening cash for both single-day & multi-day ranges)
     let register = null;
     let suggestedOpeningCash = 0;
     if (store && isSingleDay) {
@@ -81,6 +123,24 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
             });
             suggestedOpeningCash = Number(prevClosed?.closingCash || 0);
         }
+    } else if (store && !isSingleDay) {
+        const startReg = await prisma.dailyCashRegister.findUnique({
+            where: { storeId_businessDate: { storeId: store.id, businessDate: bounds.dbDateStart } }
+        });
+        if (startReg) {
+            suggestedOpeningCash = Number(startReg.openingCash || 0);
+        } else {
+            const prevClosed = await prisma.dailyCashRegister.findFirst({
+                where: { storeId: store.id, businessDate: { lt: bounds.dbDateStart }, status: 'CLOSED' },
+                orderBy: { businessDate: 'desc' }
+            });
+            suggestedOpeningCash = Number(prevClosed?.closingCash || 0);
+        }
+    } else if (!store && prisma.dailyCashRegister?.findMany) {
+        const startRegs = await prisma.dailyCashRegister.findMany({
+            where: { businessDate: bounds.dbDateStart }
+        });
+        suggestedOpeningCash = round2(startRegs.reduce((s, r) => s + Number(r.openingCash || 0), 0));
     }
 
     // 2. Fetch completed POS Orders
@@ -273,6 +333,177 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
     const amexSet = sumSettled('AMEX');
     const oldGoldSet = sumSettled('OLD_GOLD');
 
+    let dailyBreakdown;
+    if (includeDailyBreakdown) {
+        const dateKeys = enumerateDateStrings(bounds.startStr, bounds.endStr);
+        const registersInRange = prisma.dailyCashRegister?.findMany
+            ? await prisma.dailyCashRegister.findMany({
+                where: {
+                    ...storeFilter,
+                    businessDate: { gte: bounds.dbDateStart, lte: bounds.dbDateEnd }
+                },
+                orderBy: { businessDate: 'asc' }
+            })
+            : [];
+
+        const dayMap = {};
+        for (const dk of dateKeys) {
+            dayMap[dk] = {
+                date: dk,
+                registerStatus: 'NOT_OPENED',
+                openingCash: 0,
+                cashSales: 0,
+                otherCashInflows: 0,
+                totalCashInflows: 0,
+                cashExpenses: 0,
+                nonCashExpenses: 0,
+                totalExpenses: 0,
+                manualCashIn: 0,
+                manualCashOut: 0,
+                expectedCashInHand: 0,
+                actualCashCounted: null,
+                cashDroppedToSafe: 0,
+                closingCash: null,
+                cashVariance: null,
+                cardGross: 0,
+                upiGross: 0,
+                amexGross: 0,
+                oldGoldGross: 0,
+                oldGoldWeightGrams: 0,
+                oldGoldCount: 0,
+                settledCard: 0,
+                settledUpi: 0,
+                settledAmex: 0,
+                settledOldGold: 0
+            };
+        }
+
+        const dbDateStr = (d) => (d ? new Date(d).toISOString().slice(0, 10) : null);
+
+        for (const r of registersInRange) {
+            const dk = dbDateStr(r.businessDate);
+            const row = dayMap[dk];
+            if (!row) continue;
+            row.openingCash = round2(row.openingCash + Number(r.openingCash || 0));
+            row.cashDroppedToSafe = round2(row.cashDroppedToSafe + Number(r.cashDroppedToSafe || 0));
+            if (r.actualCashCounted !== null && r.actualCashCounted !== undefined) {
+                row.actualCashCounted = round2((row.actualCashCounted || 0) + Number(r.actualCashCounted));
+            }
+            if (r.closingCash !== null && r.closingCash !== undefined) {
+                row.closingCash = round2((row.closingCash || 0) + Number(r.closingCash));
+            }
+            if (r.cashVariance !== null && r.cashVariance !== undefined) {
+                row.cashVariance = round2((row.cashVariance || 0) + Number(r.cashVariance));
+            }
+            if (row.registerStatus === 'NOT_OPENED' || r.status === 'OPEN') {
+                row.registerStatus = r.status;
+            }
+        }
+
+        for (const o of posOrders) {
+            const row = dayMap[getISTDateStr(o.createdAt)];
+            if (!row) continue;
+            row.cashSales += Number(o.cashPaid || 0);
+            row.cardGross += Number(o.cardPaid || 0);
+            row.amexGross += Number(o.amexPaid || 0);
+            row.upiGross += Number(o.upiPaid || 0);
+        }
+
+        const bucketMisc = (rows, amountKey, modeKey, dateGetter) => {
+            for (const r of rows) {
+                const row = dayMap[dateGetter(r)];
+                if (!row) continue;
+                const amt = Number(r[amountKey] || 0);
+                const m = String(r[modeKey] || '').toLowerCase();
+                if (m === 'cash') row.otherCashInflows += amt;
+                else if (m === 'amex') row.amexGross += amt;
+                else if (m === 'card') row.cardGross += amt;
+                else if (['upi', 'neft', 'rtgs', 'bank_transfer', 'neft_rtgs', 'razorpay', 'online'].includes(m)) row.upiGross += amt;
+            }
+        };
+
+        if (!store) {
+            bucketMisc(imitationSales, 'grandTotal', 'paymentMode', r => getISTDateStr(r.createdAt));
+            bucketMisc(goldBarSales, 'grandTotal', 'paymentMode', r => getISTDateStr(r.createdAt));
+            bucketMisc(udharPayments, 'amount', 'paymentMethod', r => getISTDateStr(r.createdAt));
+            bucketMisc(onlineOrders, 'grandTotal', 'paymentMethod', r => getISTDateStr(r.createdAt));
+        }
+        bucketMisc(schemeInstallments, 'amount', 'method', r => getISTDateStr(r.date));
+
+        for (const m of creditMemos) {
+            const row = dayMap[getISTDateStr(m.createdAt)];
+            if (!row) continue;
+            const amt = Number(m.originalAmount || 0);
+            const pm = String(m.paymentMethod || '').toLowerCase();
+            if (pm === 'cash') row.otherCashInflows += amt;
+            else if (pm === 'amex') row.amexGross += amt;
+            else if (pm === 'card') row.cardGross += amt;
+            else if (['upi', 'neft', 'rtgs', 'bank_transfer', 'neft_rtgs'].includes(pm)) row.upiGross += amt;
+            else if (pm === 'gold_exchange') {
+                row.oldGoldCount += 1;
+                const exWt = Number(m.exchangeWeight || 0);
+                const rate = Number(m.lockedGoldRate || 0);
+                row.oldGoldWeightGrams += exWt;
+                row.oldGoldGross += exWt > 0 && rate > 0 ? round2(exWt * rate) : amt;
+            }
+        }
+
+        for (const cb of cashbooks) {
+            if (String(cb.source || '').startsWith('expense_')) continue;
+            if (String(cb.source || '').startsWith('sale_')) continue;
+            const row = dayMap[dbDateStr(cb.date)];
+            if (!row) continue;
+            if (cb.type === 'cash_in') {
+                row.manualCashIn += Number(cb.amount || 0);
+                row.otherCashInflows += Number(cb.amount || 0);
+            }
+            if (cb.type === 'cash_out') row.manualCashOut += Number(cb.amount || 0);
+        }
+
+        for (const ex of expenses) {
+            const row = dayMap[dbDateStr(ex.date)];
+            if (!row) continue;
+            const amt = Number(ex.amount || 0);
+            row.totalExpenses += amt;
+            if (String(ex.paymentMethod || 'cash').toLowerCase() === 'cash') row.cashExpenses += amt;
+            else row.nonCashExpenses += amt;
+        }
+
+        for (const st of settlements) {
+            if (st.status !== 'SETTLED') continue;
+            const row = dayMap[dbDateStr(st.settlementDate)];
+            if (!row) continue;
+            const amt = Number(st.grossAmount || 0);
+            if (st.channel === 'CARD') row.settledCard += amt;
+            else if (st.channel === 'UPI') row.settledUpi += amt;
+            else if (st.channel === 'AMEX') row.settledAmex += amt;
+            else if (st.channel === 'OLD_GOLD') row.settledOldGold += amt;
+        }
+
+        dailyBreakdown = dateKeys.map(dk => {
+            const r = dayMap[dk];
+            r.cashSales = round2(r.cashSales);
+            r.otherCashInflows = round2(r.otherCashInflows);
+            r.totalCashInflows = round2(r.cashSales + r.otherCashInflows);
+            r.cashExpenses = round2(r.cashExpenses);
+            r.nonCashExpenses = round2(r.nonCashExpenses);
+            r.totalExpenses = round2(r.totalExpenses);
+            r.manualCashIn = round2(r.manualCashIn);
+            r.manualCashOut = round2(r.manualCashOut);
+            r.expectedCashInHand = round2(r.openingCash + r.totalCashInflows - r.cashExpenses - r.manualCashOut);
+            r.cardGross = round2(r.cardGross);
+            r.upiGross = round2(r.upiGross);
+            r.amexGross = round2(r.amexGross);
+            r.oldGoldGross = round2(r.oldGoldGross);
+            r.oldGoldWeightGrams = round3(r.oldGoldWeightGrams);
+            r.settledCard = round2(r.settledCard);
+            r.settledUpi = round2(r.settledUpi);
+            r.settledAmex = round2(r.settledAmex);
+            r.settledOldGold = round2(r.settledOldGold);
+            return r;
+        });
+    }
+
     return {
         dateRange: { startDate: bounds.startStr, endDate: bounds.endStr, isSingleDay },
         store: store ? { id: store.id, name: store.name, shop_id: store.shop_id } : null,
@@ -345,7 +576,33 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
                 records: oldGoldSet.records
             }
         },
-        cashMovements: cashbooks
+        cashMovements: cashbooks,
+        ...(dailyBreakdown ? { dailyBreakdown } : {})
+    };
+};
+
+/**
+ * Downloadable Cash Flow Report (Daily-wise, Month-wise, or Date-Range-wise)
+ */
+const getCashFlowReport = async ({ storeId, allStores = false, mode = 'range', date, month, startDate, endDate }) => {
+    const range = resolveReportDateRange({ mode, date, month, startDate, endDate });
+    const summary = await getCashFlowSummary({
+        storeId,
+        allStores,
+        startDate: range.startDate,
+        endDate: range.endDate,
+        includeDailyBreakdown: true
+    });
+    return {
+        reportMeta: {
+            mode: range.mode,
+            label: range.label,
+            month: range.month || null,
+            startDate: range.startDate,
+            endDate: range.endDate,
+            generatedAt: new Date().toISOString()
+        },
+        ...summary
     };
 };
 
@@ -853,6 +1110,7 @@ const recordSettlement = async (payload, user, headerShopId) => {
 
 module.exports = {
     getCashFlowSummary,
+    getCashFlowReport,
     openCashRegister,
     closeCashRegister,
     reopenCashRegister,
