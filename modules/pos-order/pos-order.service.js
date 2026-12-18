@@ -738,14 +738,17 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             m.nonGoldCreditUsed = Decimal.max(0, cashDeducted.minus(m.goldCreditUsed));
             remainingPayableForReturnMemos = Decimal.max(0, remainingPayableForReturnMemos.minus(cashDeducted));
         } else {
+            let goldPortion = new Decimal(0);
             if (m.initialGrams && m.initialGrams.gt(0)) {
                 const fractionConsumed = Decimal.min(1, m.consumedGrams.dividedBy(m.initialGrams));
-                cashDeducted = Decimal.min(m.balance, fractionConsumed.times(m.originalAmount || m.balance));
+                goldPortion = Decimal.min(m.balance, fractionConsumed.times(m.balance));
             } else {
-                cashDeducted = Decimal.min(m.balance, m.consumedValue);
+                goldPortion = Decimal.min(m.balance, m.consumedValue);
             }
-            m.goldCreditUsed = cashDeducted;
-            m.nonGoldCreditUsed = new Decimal(0);
+            // Deduct full available cash balance (up to remaining bill total), applying leftover advance after gold lock to making/GST
+            cashDeducted = Decimal.min(m.balance, remainingPayableForReturnMemos);
+            m.goldCreditUsed = Decimal.min(goldPortion, cashDeducted);
+            m.nonGoldCreditUsed = Decimal.max(0, cashDeducted.minus(m.goldCreditUsed));
             remainingPayableForReturnMemos = Decimal.max(0, remainingPayableForReturnMemos.minus(cashDeducted));
         }
         m.cashAdvanceDeducted = cashDeducted;

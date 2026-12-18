@@ -83,6 +83,29 @@ const recordSettlement = asyncHandler(async (req, res) => {
     ApiResponse.created(rec, 'Settlement batch recorded').send(res);
 });
 
+const listBanks = asyncHandler(async (req, res) => {
+    const storeId = req.query.storeId || req.headers['x-shop-id'] || null;
+    const includeInactive = req.query.includeInactive === 'true';
+    const banks = await cashFlowService.listBankAccounts({ storeId, includeInactive });
+    ApiResponse.success(banks, 'Bank accounts fetched').send(res);
+});
+
+const createBank = asyncHandler(async (req, res) => {
+    const bank = await cashFlowService.createBankAccount(req.body, req.user);
+    ApiResponse.created(bank, 'Bank account created').send(res);
+});
+
+const updateBank = asyncHandler(async (req, res) => {
+    const bank = await cashFlowService.updateBankAccount(req.params.id, req.body, req.user);
+    ApiResponse.success(bank, 'Bank account updated').send(res);
+});
+
+const createBankDrop = asyncHandler(async (req, res) => {
+    const headerShopId = req.headers['x-shop-id'] || null;
+    const drop = await cashFlowService.createBankCashDrop(req.body, req.user, headerShopId);
+    ApiResponse.created(drop, 'Cash bank drop recorded').send(res);
+});
+
 module.exports = {
     getSummary,
     getReport,
@@ -93,5 +116,9 @@ module.exports = {
     deleteExpense,
     recordMovement,
     getSettlement,
-    recordSettlement
+    recordSettlement,
+    listBanks,
+    createBank,
+    updateBank,
+    createBankDrop
 };

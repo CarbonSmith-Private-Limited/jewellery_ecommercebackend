@@ -21,6 +21,8 @@ function createCashFlowMemoryDB() {
         expenses: [],
         cashbooks: [],
         settlements: [],
+        bankAccounts: [],
+        bankCashDrops: [],
         audits: []
     };
 
@@ -153,6 +155,50 @@ function createCashFlowMemoryDB() {
                 const row = { id: `aud-${++db.seq}`, createdAt: new Date(), ...data };
                 db.audits.push(row);
                 return row;
+            }
+        },
+        bankAccount: {
+            findMany: async ({ where } = {}) => db.bankAccounts.filter(b => matchWhere(b, where)).map(b => ({
+                ...b,
+                store: b.storeId ? db.stores.find(s => s.id === b.storeId) || null : null,
+                createdBy: db.users.find(u => u.id === b.createdById) || null
+            })),
+            findUnique: async ({ where }) => db.bankAccounts.find(b => matchWhere(b, where)) || null,
+            create: async ({ data }) => {
+                const row = { id: `bank-${++db.seq}`, createdAt: new Date(), updatedAt: new Date(), ...data };
+                db.bankAccounts.push(row);
+                return {
+                    ...row,
+                    store: row.storeId ? db.stores.find(s => s.id === row.storeId) || null : null,
+                    createdBy: db.users.find(u => u.id === row.createdById) || null
+                };
+            },
+            update: async ({ where, data }) => {
+                const b = db.bankAccounts.find(x => matchWhere(x, where));
+                if (b) Object.assign(b, data, { updatedAt: new Date() });
+                return b ? {
+                    ...b,
+                    store: b.storeId ? db.stores.find(s => s.id === b.storeId) || null : null,
+                    createdBy: db.users.find(u => u.id === b.createdById) || null
+                } : null;
+            }
+        },
+        bankCashDrop: {
+            findMany: async ({ where } = {}) => db.bankCashDrops.filter(d => matchWhere(d, where)).map(d => ({
+                ...d,
+                bankAccount: db.bankAccounts.find(b => b.id === d.bankAccountId) || null,
+                store: db.stores.find(s => s.id === d.storeId) || null,
+                performedBy: db.users.find(u => u.id === d.performedById) || null
+            })),
+            create: async ({ data }) => {
+                const row = { id: `drop-${++db.seq}`, createdAt: new Date(), ...data };
+                db.bankCashDrops.push(row);
+                return {
+                    ...row,
+                    bankAccount: db.bankAccounts.find(b => b.id === row.bankAccountId) || null,
+                    store: db.stores.find(s => s.id === row.storeId) || null,
+                    performedBy: db.users.find(u => u.id === row.performedById) || null
+                };
             }
         }
     };
@@ -571,4 +617,153 @@ test('Cash Flow Report Generation: Daily-wise, Month-wise & Date-Range-wise with
     await assert.rejects(() => cashFlowService.getCashFlowReport({ mode: 'range', startDate: '2026-12-20', endDate: '2026-12-10' }), /cannot be after/);
     await assert.rejects(() => cashFlowService.getCashFlowReport({ mode: 'monthly', month: '2026-13-01' }), /Invalid month format/);
     await assert.rejects(() => cashFlowService.getCashFlowReport({ mode: 'range', startDate: '2025-01-01', endDate: '2026-12-31' }), /cannot exceed 366 days/);
+});
+
+test('Bank Master & Cash-to-Bank Drop: Auto-Fetch Cash, Remaining Store Cash, Audit Trail & Guards', async () => {
+    const adminUser = { id: 'u-admin', name: 'Admin', role: 'admin' };
+    const empUser = { id: 'u-1', name: 'Cashier', role: 'sales_staff' };
+
+    // 1. Admin creates a global HDFC bank & a Mumbai-only ICICI bank
+    const hdfc = await cashFlowService.createBankAccount({
+        bankName: 'HDFC Bank',
+        accountHolder: 'Carbon Smith Pvt Ltd',
+        accountNumber: '50200012345678',
+        ifscCode: 'HDFC0000123',
+        branchName: 'MG Road'
+    }, adminUser);
+    assert.equal(hdfc.bankName, 'HDFC Bank');
+    assert.ok(db.audits.some(a => a.entityType === 'BankAccount' && a.entityId === hdfc.id && a.action === 'CREATE_BANK_ACCOUNT'));
+
+    const mumBank = await cashFlowService.createBankAccount({
+        bankName: 'ICICI Bank',
+        accountHolder: 'Carbon Smith Mumbai',
+        accountNumber: '000405001122',
+        storeId: 'CS-MUM'
+    }, adminUser);
+
+    // CS-PUNE should only see HDFC (global), NOT ICICI (CS-MUM only)
+    const puneBanks = await cashFlowService.listBankAccounts({ storeId: 'CS-PUNE' });
+    assert.equal(puneBanks.some(b => b.id === hdfc.id), true);
+    assert.equal(puneBanks.some(b => b.id === mumBank.id), false);
+
+    // 2. Check live available store cash on 2026-12-15 for CS-PUNE
+    const beforeSum = await cashFlowService.getCashFlowSummary({ storeId: 'CS-PUNE', date: '2026-12-15' });
+    const availBefore = beforeSum.inHandCash.expectedCashInHand;
+    assert.ok(availBefore > 20000);
+
+    // Over-drop (> available cash) must reject
+    await assert.rejects(
+        () => cashFlowService.createBankCashDrop({ bankAccountId: hdfc.id, amount: availBefore + 500, date: '2026-12-15' }, empUser, 'CS-PUNE'),
+        /cannot exceed available in-hand store cash/
+    );
+
+    // Other-branch bank must reject
+    await assert.rejects(
+        () => cashFlowService.createBankCashDrop({ bankAccountId: mumBank.id, amount: 1000, date: '2026-12-15' }, empUser, 'CS-PUNE'),
+        /belongs to another branch/
+    );
+
+    // 3. Employee records a ₹20,000 Cash-to-Bank Drop to HDFC
+    const drop = await cashFlowService.createBankCashDrop({
+        bankAccountId: hdfc.id,
+        amount: 20000,
+        date: '2026-12-15',
+        referenceNo: 'SLIP-9988',
+        notes: 'Evening bank deposit'
+    }, empUser, 'CS-PUNE');
+
+    assert.equal(drop.cashBeforeDrop, availBefore);
+    assert.equal(drop.amount, 20000);
+    assert.equal(drop.remainingCashInStore, Number((availBefore - 20000).toFixed(2)));
+
+    // Verify Audit log recorded who, role, bank, before, drop, remaining
+    const dropAudit = db.audits.find(a => a.entityType === 'BankCashDrop' && a.entityId === drop.id && a.action === 'CASH_BANK_DROP');
+    assert.ok(dropAudit);
+    assert.equal(dropAudit.performedById, 'u-1');
+    assert.equal(dropAudit.changes.performedByRole, 'sales_staff');
+    assert.equal(dropAudit.changes.bankName, 'HDFC Bank');
+    assert.equal(dropAudit.changes.remainingCashInStore, drop.remainingCashInStore);
+
+    // 4. Summary & Report reflect exact remaining store cash (no double-counting!)
+    const afterSum = await cashFlowService.getCashFlowSummary({ storeId: 'CS-PUNE', date: '2026-12-15' });
+    assert.equal(afterSum.inHandCash.bankDropsTotal, 20000);
+    assert.equal(afterSum.inHandCash.expectedCashInHand, drop.remainingCashInStore);
+    assert.equal(afterSum.bankDrops.totalDropped, 20000);
+    assert.equal(afterSum.bankDrops.count, 1);
+
+    const dailyRep = await cashFlowService.getCashFlowReport({ storeId: 'CS-PUNE', mode: 'daily', date: '2026-12-15' });
+    assert.equal(dailyRep.dailyBreakdown[0].bankDropsTotal, 20000);
+    assert.equal(dailyRep.dailyBreakdown[0].expectedCashInHand, drop.remainingCashInStore);
+
+    // 5. Deactivating bank blocks future drops; CLOSED register blocks drops
+    await cashFlowService.updateBankAccount(hdfc.id, { isActive: false }, adminUser);
+    await assert.rejects(
+        () => cashFlowService.createBankCashDrop({ bankAccountId: hdfc.id, amount: 100, date: '2026-12-15' }, empUser, 'CS-PUNE'),
+        /inactive/
+    );
+    await assert.rejects(
+        () => cashFlowService.createBankCashDrop({ bankAccountId: mumBank.id, amount: 100, date: '2026-12-10' }, empUser, 'CS-MUM'),
+        /CLOSED/
+    );
+});
+
+test('Bank Cash Drops Exhaustive Edge Cases: Multiple Sequential Drops to Zero, Re-Activate, Reopen-Then-Drop, All-Stores Rollup & Controller Dispatch', async () => {
+    const adminUser = { id: 'u-admin', name: 'Admin', role: 'admin' };
+    const empUser = { id: 'u-1', name: 'Cashier', role: 'sales_staff' };
+
+    // 1. Re-activate HDFC bank & verify UPDATE_BANK_ACCOUNT audit log
+    const hdfc = db.bankAccounts.find(b => b.bankName === 'HDFC Bank');
+    const mumBank = db.bankAccounts.find(b => b.bankName === 'ICICI Bank');
+    const reactivated = await cashFlowService.updateBankAccount(hdfc.id, { isActive: true, branchName: 'FC Road' }, adminUser);
+    assert.equal(reactivated.isActive, true);
+    assert.equal(reactivated.branchName, 'FC Road');
+    assert.ok(db.audits.some(a => a.entityType === 'BankAccount' && a.entityId === hdfc.id && a.action === 'UPDATE_BANK_ACCOUNT'));
+
+    // 2. Guards: 0 / negative / non-existent bank / missing store
+    await assert.rejects(() => cashFlowService.createBankCashDrop({ bankAccountId: hdfc.id, amount: 0, date: '2026-12-15' }, empUser, 'CS-PUNE'), /greater than 0/);
+    await assert.rejects(() => cashFlowService.createBankCashDrop({ bankAccountId: hdfc.id, amount: -50, date: '2026-12-15' }, empUser, 'CS-PUNE'), /greater than 0/);
+    await assert.rejects(() => cashFlowService.createBankCashDrop({ bankAccountId: 'no-such-bank', amount: 100, date: '2026-12-15' }, empUser, 'CS-PUNE'), /not found/);
+    await assert.rejects(() => cashFlowService.createBankCashDrop({ bankAccountId: hdfc.id, amount: 100, date: '2026-12-15' }, empUser, null), /store context/i);
+
+    // 3. Multiple sequential drops on CS-PUNE (2026-12-15) down to exact ₹0.00 remaining
+    const s1 = await cashFlowService.getCashFlowSummary({ storeId: 'CS-PUNE', date: '2026-12-15' });
+    const rem1 = s1.inHandCash.expectedCashInHand; // 13,800
+    assert.ok(rem1 > 5000);
+
+    const drop2 = await cashFlowService.createBankCashDrop({ bankAccountId: hdfc.id, amount: 5000, date: '2026-12-15', referenceNo: 'SLIP-2' }, adminUser, 'CS-PUNE');
+    assert.equal(drop2.cashBeforeDrop, rem1);
+    assert.equal(drop2.remainingCashInStore, Number((rem1 - 5000).toFixed(2)));
+
+    // Drop exact remaining balance -> ₹0.00 left in store
+    const drop3 = await cashFlowService.createBankCashDrop({ bankAccountId: hdfc.id, amount: drop2.remainingCashInStore, date: '2026-12-15', referenceNo: 'SLIP-3' }, empUser, 'CS-PUNE');
+    assert.equal(drop3.remainingCashInStore, 0);
+
+    // Next ₹1 drop must fail
+    await assert.rejects(
+        () => cashFlowService.createBankCashDrop({ bankAccountId: hdfc.id, amount: 1, date: '2026-12-15' }, empUser, 'CS-PUNE'),
+        /cannot exceed available in-hand store cash/
+    );
+
+    // 4. Reopen closed CS-MUM day (2026-12-10) -> Bank drop succeeds and reduces store cash accurately
+    await cashFlowService.reopenCashRegister({ date: '2026-12-10', reason: 'Need to drop cash to ICICI' }, adminUser, 'CS-MUM');
+    const mumBefore = await cashFlowService.getCashFlowSummary({ storeId: 'CS-MUM', date: '2026-12-10' });
+    const mumDrop = await cashFlowService.createBankCashDrop({ bankAccountId: mumBank.id, amount: 4000, date: '2026-12-10', referenceNo: 'MUM-SLIP-1' }, empUser, 'CS-MUM');
+    assert.equal(mumDrop.remainingCashInStore, Number((mumBefore.inHandCash.expectedCashInHand - 4000).toFixed(2)));
+
+    // 5. All-Stores rollup across 2026-12-10..2026-12-15 sums both CS-PUNE and CS-MUM bank drops
+    const allRange = await cashFlowService.getCashFlowSummary({ allStores: true, startDate: '2026-12-10', endDate: '2026-12-15' });
+    assert.equal(allRange.inHandCash.bankDropsTotal, Number((20000 + 5000 + drop2.remainingCashInStore + 4000).toFixed(2)));
+    assert.equal(allRange.bankDrops.count, 4);
+
+    // 6. Controller & validation contracts for Bank Master & Bank Drops
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const cfController = require('../modules/cash-flow/cashFlow.controller');
+    const cfValSrc = fs.readFileSync(path.join(__dirname, '../modules/cash-flow/cashFlow.validation.js'), 'utf8');
+    for (const fn of ['listBanks', 'createBank', 'updateBank', 'createBankDrop']) {
+        assert.equal(typeof cfController[fn], 'function', `Missing controller: ${fn}`);
+    }
+    for (const key of ['createBankAccount', 'updateBankAccount', 'createBankCashDrop']) {
+        assert.ok(cfValSrc.includes(key), `Missing validation: ${key}`);
+    }
 });

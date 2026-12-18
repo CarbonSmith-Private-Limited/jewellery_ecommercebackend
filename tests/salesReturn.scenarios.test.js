@@ -1811,3 +1811,90 @@ test('Scenario 3, 10 & 16: Side-by-Side ADVANCE vs SALES_RETURN Redemption Parit
     assert.equal(restoredRetMemo.remainingGrams, 5);
     assert.equal(restoredRetMemo.status, 'active');
 });
+
+test('Advance Credit Memo Full Balance Deduction: CS-CM-006 (₹5,000 / 2.000g on 1.48g Bill -> Deducts Full ₹5,000), Small Bill Cap & Multi-Memo FIFO', async () => {
+    // Seed 1.48g 22K Bali product + small 0.20g 22K Nose Pin (< ₹5,000 bill)
+    db.products.push(
+        {
+            id: 'prod-bali-148', sku: 'CS-GEN-GOL-G-755554', tagId: 'TAG-BALI-148', name: 'GOLD GENTS BALI SINGLE',
+            stock: 5, status: 'active', internalState: 'AVAILABLE', gstRate: 3, wastage: 0,
+            makingCharges: 2668.44, makingChargeType: 'fixed', discount: 0,
+            metalDetails: { metalType: 'Gold', purity: '22K', grossWeight: 1.48, netWeight: 1.48 }, stoneDetails: []
+        },
+        {
+            id: 'prod-pin-020', sku: 'SKU-PIN-020', tagId: 'TAG-PIN-020', name: 'Small 22K Nose Pin 0.20g',
+            stock: 5, status: 'active', internalState: 'AVAILABLE', gstRate: 3, wastage: 0,
+            makingCharges: 300, makingChargeType: 'fixed', discount: 0,
+            metalDetails: { metalType: 'Gold', purity: '22K', grossWeight: 0.20, netWeight: 0.20 }, stoneDetails: []
+        }
+    );
+
+    // CS-CM-TEST-006: ₹5,000 advance holding 2.000g (22K) @ ₹12,020/g
+    db.creditMemos.push({
+        id: 'cm-test-006', memoId: 'CS-CM-TEST-006', customerId: 'cust-1', storeId: 'store-pune',
+        memoCategory: 'ADVANCE', status: 'active', balance: 5000, originalAmount: 5000,
+        isRateLocked: true, referencePurity: '22K', lockedGoldRate: 12020,
+        lockedGrams: 2.0, remainingGrams: 2.0, lockedPureGrams: 1.8333, remainingPureGrams: 1.8333,
+        createdAt: new Date(Date.now() - 10000)
+    });
+
+    // 1. CS-CM-TEST-006 on 1.48g Bali: consumes 1.48g @ ₹12,020/g AND deducts FULL ₹5,000 (₹3,700 gold + ₹1,300 non-gold)
+    const baliCart = await posOrderService.calculateCartPrice([{ sku: 'CS-GEN-GOL-G-755554', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-TEST-006']);
+    assert.equal(baliCart.summary.goldLock.memos[0].consumedRefGrams, 1.48);
+    assert.equal(baliCart.summary.goldLock.memos[0].consumedValue, 5000);
+    assert.equal(baliCart.summary.goldLock.memos[0].goldCreditUsed, 3700);
+    assert.equal(baliCart.summary.goldLock.memos[0].nonGoldCreditUsed, 1300);
+    assert.equal(baliCart.summary.goldLock.memos[0].remainingBalance, 0);
+
+    // 2. Complete order with full ₹5,000 -> CS-CM-TEST-006 closes cleanly (balance=0, remainingGrams=0, status=applied)
+    const netPayable = Number((baliCart.summary.total - 5000).toFixed(2));
+    const ordBali = await posOrderService.createOrder({
+        shop_id: 'CS-PUNE', customerId: 'cust-1', billedBy: 'staff-1',
+        subTotal: baliCart.summary.subtotal, taxTotal: baliCart.summary.gst, grandTotal: baliCart.summary.total, skipCreditMemoOtp: true,
+        items: [{ product: 'prod-bali-148', quantity: 1, price: baliCart.summary.total, totalAmount: baliCart.summary.total }],
+        payments: [
+            { method: 'credit_memo', referenceId: 'CS-CM-TEST-006', amount: 5000, consumedRefGrams: 1.48, goldCreditUsed: 3700, nonGoldCreditUsed: 1300 },
+            { method: 'cash', amount: netPayable }
+        ]
+    });
+    const closedMemo = db.creditMemos.find(m => m.id === 'cm-test-006');
+    assert.equal(closedMemo.balance, 0);
+    assert.equal(closedMemo.remainingGrams, 0);
+    assert.equal(closedMemo.status, 'applied');
+
+    // Cancel order -> restores ₹5,000 & 2.000g cleanly
+    await posOrderService.reverseCreditMemoRedemptionsForOrder(ordBali.id, 1);
+    assert.equal(closedMemo.balance, 5000);
+    assert.equal(closedMemo.remainingGrams, 2);
+    assert.equal(closedMemo.status, 'active');
+
+    // 3. Small bill (< ₹5,000) caps deduction at bill total and preserves leftover balance
+    const smallCart = await posOrderService.calculateCartPrice([{ sku: 'SKU-PIN-020', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-TEST-006']);
+    assert.equal(smallCart.summary.goldLock.memos[0].consumedValue, smallCart.summary.total);
+    assert.equal(smallCart.summary.goldLock.memos[0].remainingBalance, Number((5000 - smallCart.summary.total).toFixed(2)));
+
+    // 4. Multi-memo FIFO: CS-CM-TEST-006 (₹5k) + CS-CM-TEST-006B (₹5k) on Bali bill -> both deduct ₹5k (total ₹10,000)
+    db.creditMemos.push({
+        id: 'cm-test-006b', memoId: 'CS-CM-TEST-006B', customerId: 'cust-1', storeId: 'store-pune',
+        memoCategory: 'ADVANCE', status: 'active', balance: 5000, originalAmount: 5000,
+        isRateLocked: true, referencePurity: '22K', lockedGoldRate: 12020,
+        lockedGrams: 2.0, remainingGrams: 2.0, lockedPureGrams: 1.8333, remainingPureGrams: 1.8333,
+        createdAt: new Date()
+    });
+    const twoMemoCart = await posOrderService.calculateCartPrice([{ sku: 'CS-GEN-GOL-G-755554', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-TEST-006', 'CS-CM-TEST-006B']);
+    assert.equal(twoMemoCart.summary.goldLock.totalAdvanceDeduction, 10000);
+
+    // 5. Above hold weight (3.000g > 2.000g held): first 2.000g @ locked ₹12,020/g + excess 1.000g @ today's current 22K rate (₹5,800/g) + full ₹5,000 deducted!
+    db.products.push({
+        id: 'prod-3g-22k', sku: 'SKU-3G-22K', tagId: 'TAG-3G-22K', name: '3g 22K Ring',
+        stock: 5, status: 'active', internalState: 'AVAILABLE', gstRate: 3, wastage: 0,
+        makingCharges: 1000, makingChargeType: 'fixed', discount: 0,
+        metalDetails: { metalType: 'Gold', purity: '22K', grossWeight: 3.0, netWeight: 3.0 }, stoneDetails: []
+    });
+    const overHoldCart = await posOrderService.calculateCartPrice([{ sku: 'SKU-3G-22K', quantity: 1 }], 'CS-PUNE', null, ['CS-CM-TEST-006']);
+    assert.equal(overHoldCart.items[0].calculatedPrice.rateLock.appliedProductGrams, 2);
+    assert.equal(overHoldCart.items[0].calculatedPrice.rateLock.remainingProductGrams, 1);
+    assert.equal(overHoldCart.items[0].calculatedPrice.currentPurityRate, 5800);
+    assert.equal(overHoldCart.items[0].calculatedPrice.metalValue, Number((2 * 12020 + 1 * 5800).toFixed(2)));
+    assert.equal(overHoldCart.summary.goldLock.memos[0].consumedValue, 5000);
+});
