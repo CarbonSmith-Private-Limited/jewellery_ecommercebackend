@@ -31,6 +31,6 @@ router.post('/settlements', checkAnyPermission([PERMISSIONS.VIEW_FINANCIAL_REPOR
 router.get('/banks', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.VIEW_STORE_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS, PERMISSIONS.CONFIGURE_GLOBAL_SETTINGS]), controller.listBanks);
 router.post('/banks', checkAnyPermission([PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.CONFIGURE_GLOBAL_SETTINGS, PERMISSIONS.VIEW_GLOBAL_REPORTS]), validate(validation.createBankAccount), controller.createBank);
 router.patch('/banks/:id', checkAnyPermission([PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.CONFIGURE_GLOBAL_SETTINGS, PERMISSIONS.VIEW_GLOBAL_REPORTS]), validate(validation.updateBankAccount), controller.updateBank);
-router.post('/bank-drops', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.VIEW_STORE_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS]), validate(validation.createBankCashDrop), controller.createBankCashDrop);
+router.post('/bank-drops', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.VIEW_STORE_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS]), validate(validation.createBankCashDrop), controller.createBankDrop);
 
 module.exports = router;
