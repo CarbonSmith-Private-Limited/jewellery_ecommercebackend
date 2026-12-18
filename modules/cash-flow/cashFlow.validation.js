@@ -65,11 +65,49 @@ const recordSettlement = {
     })
 };
 
+const createBankAccount = {
+    body: Joi.object({
+        bankName: Joi.string().min(2).max(120).required(),
+        accountHolder: Joi.string().min(2).max(120).required(),
+        accountNumber: Joi.string().min(4).max(40).required(),
+        ifscCode: Joi.string().allow('', null).max(20).optional(),
+        branchName: Joi.string().allow('', null).max(120).optional(),
+        storeId: Joi.string().allow('', null).optional(),
+        isActive: Joi.boolean().default(true)
+    })
+};
+
+const updateBankAccount = {
+    body: Joi.object({
+        bankName: Joi.string().min(2).max(120).optional(),
+        accountHolder: Joi.string().min(2).max(120).optional(),
+        accountNumber: Joi.string().min(4).max(40).optional(),
+        ifscCode: Joi.string().allow('', null).max(20).optional(),
+        branchName: Joi.string().allow('', null).max(120).optional(),
+        storeId: Joi.string().allow('', null).optional(),
+        isActive: Joi.boolean().optional()
+    })
+};
+
+const createBankCashDrop = {
+    body: Joi.object({
+        storeId: Joi.string().allow('', null).optional(),
+        bankAccountId: Joi.string().required(),
+        amount: Joi.number().positive().required(),
+        date: Joi.string().allow('', null).optional(),
+        referenceNo: Joi.string().allow('', null).max(120).optional(),
+        notes: Joi.string().allow('', null).max(500).optional()
+    })
+};
+
 module.exports = {
     openCashRegister,
     closeCashRegister,
     reopenCashRegister,
     createExpense,
     cashMovement,
-    recordSettlement
+    recordSettlement,
+    createBankAccount,
+    updateBankAccount,
+    createBankCashDrop
 };

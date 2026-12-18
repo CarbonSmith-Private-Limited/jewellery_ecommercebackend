@@ -211,8 +211,8 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
             : Promise.resolve([])
     ]);
 
-    // 4. Expenses & Manual Cashbook Entries
-    const [expenses, cashbooks, settlements] = await Promise.all([
+    // 4. Expenses, Manual Cashbook Entries, Settlements & Bank Cash Drops
+    const [expenses, cashbooks, settlements, bankDrops] = await Promise.all([
         prisma.expense.findMany({
             where: {
                 ...storeFilter,
@@ -239,7 +239,21 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
             },
             include: { settledBy: { select: { id: true, name: true } } },
             orderBy: { createdAt: 'desc' }
-        })
+        }),
+        prisma.bankCashDrop?.findMany
+            ? prisma.bankCashDrop.findMany({
+                where: {
+                    ...storeFilter,
+                    dropDate: { gte: bounds.dbDateStart, lte: bounds.dbDateEnd }
+                },
+                include: {
+                    bankAccount: { select: { id: true, bankName: true, accountNumber: true, accountHolder: true, ifscCode: true } },
+                    store: { select: { id: true, name: true, shop_id: true } },
+                    performedBy: { select: { id: true, name: true, role: true } }
+                },
+                orderBy: { createdAt: 'desc' }
+            })
+            : Promise.resolve([])
     ]);
 
     // Aggregate Payment Channels
@@ -290,15 +304,18 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
         }
     }
 
-    // Manual Cashbook inflows/outflows (excluding expense_cash which is summed from Expense table directly)
+    // Manual Cashbook inflows/outflows (excluding expense_cash, sale_, and bank_drop which is summed from BankCashDrop directly)
     let manualCashIn = 0;
     let manualCashOut = 0;
     for (const cb of cashbooks) {
         if (String(cb.source || '').startsWith('expense_')) continue;
         if (String(cb.source || '').startsWith('sale_')) continue;
+        if (cb.source === 'bank_drop') continue;
         if (cb.type === 'cash_in') manualCashIn += Number(cb.amount || 0);
         if (cb.type === 'cash_out') manualCashOut += Number(cb.amount || 0);
     }
+
+    const bankDropsTotal = round2(bankDrops.reduce((s, d) => s + Number(d.amount || 0), 0));
 
     let totalExpenses = 0;
     let cashExpenses = 0;
@@ -311,7 +328,7 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
     }
 
     const totalCashInflows = round2(posCash + imi.cash + gbar.cash + sch.cash + memoCash + udhar.cash + online.cash + manualCashIn);
-    const totalCashOutflows = round2(cashExpenses + manualCashOut);
+    const totalCashOutflows = round2(cashExpenses + manualCashOut + bankDropsTotal);
     const openingCash = Number(register?.openingCash ?? suggestedOpeningCash ?? 0);
     const expectedCashInHand = round2(openingCash + totalCashInflows - totalCashOutflows);
 
@@ -360,6 +377,7 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
                 totalExpenses: 0,
                 manualCashIn: 0,
                 manualCashOut: 0,
+                bankDropsTotal: 0,
                 expectedCashInHand: 0,
                 actualCashCounted: null,
                 cashDroppedToSafe: 0,
@@ -451,6 +469,7 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
         for (const cb of cashbooks) {
             if (String(cb.source || '').startsWith('expense_')) continue;
             if (String(cb.source || '').startsWith('sale_')) continue;
+            if (cb.source === 'bank_drop') continue;
             const row = dayMap[dbDateStr(cb.date)];
             if (!row) continue;
             if (cb.type === 'cash_in') {
@@ -458,6 +477,12 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
                 row.otherCashInflows += Number(cb.amount || 0);
             }
             if (cb.type === 'cash_out') row.manualCashOut += Number(cb.amount || 0);
+        }
+
+        for (const bd of bankDrops) {
+            const row = dayMap[dbDateStr(bd.dropDate)];
+            if (!row) continue;
+            row.bankDropsTotal += Number(bd.amount || 0);
         }
 
         for (const ex of expenses) {
@@ -490,7 +515,8 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
             r.totalExpenses = round2(r.totalExpenses);
             r.manualCashIn = round2(r.manualCashIn);
             r.manualCashOut = round2(r.manualCashOut);
-            r.expectedCashInHand = round2(r.openingCash + r.totalCashInflows - r.cashExpenses - r.manualCashOut);
+            r.bankDropsTotal = round2(r.bankDropsTotal);
+            r.expectedCashInHand = round2(r.openingCash + r.totalCashInflows - r.cashExpenses - r.manualCashOut - r.bankDropsTotal);
             r.cardGross = round2(r.cardGross);
             r.upiGross = round2(r.upiGross);
             r.amexGross = round2(r.amexGross);
@@ -529,8 +555,19 @@ const getCashFlowSummary = async ({ storeId, allStores = false, date, startDate,
             totalCashInflows,
             cashExpenses: round2(cashExpenses),
             manualCashOut: round2(manualCashOut),
+            bankDropsTotal: round2(bankDropsTotal),
             totalCashOutflows,
             expectedCashInHand
+        },
+        bankDrops: {
+            totalDropped: round2(bankDropsTotal),
+            count: bankDrops.length,
+            items: bankDrops.map(d => ({
+                ...d,
+                amount: Number(d.amount || 0),
+                cashBeforeDrop: Number(d.cashBeforeDrop || 0),
+                remainingCashInStore: Number(d.remainingCashInStore || 0)
+            }))
         },
         expensesSummary: {
             totalExpenses: round2(totalExpenses),
@@ -1108,6 +1145,219 @@ const recordSettlement = async (payload, user, headerShopId) => {
     });
 };
 
+/**
+ * Bank Account Master (Admin / SuperAdmin)
+ */
+const listBankAccounts = async ({ storeId, includeInactive = false } = {}) => {
+    let store = null;
+    if (storeId) {
+        store = await resolveStore(prisma, storeId);
+        if (!store) throw ApiError.notFound('Store not found');
+    }
+    return await prisma.bankAccount.findMany({
+        where: {
+            ...(includeInactive ? {} : { isActive: true }),
+            ...(store ? { OR: [{ storeId: store.id }, { storeId: null }] } : {})
+        },
+        include: {
+            store: { select: { id: true, name: true, shop_id: true } },
+            createdBy: { select: { id: true, name: true } }
+        },
+        orderBy: [{ isActive: 'desc' }, { createdAt: 'desc' }]
+    });
+};
+
+const createBankAccount = async (payload, user) => {
+    let store = null;
+    if (payload.storeId) {
+        store = await requireStore(prisma, payload.storeId);
+    }
+    return await prisma.$transaction(async (tx) => {
+        const bank = await tx.bankAccount.create({
+            data: {
+                bankName: payload.bankName.trim(),
+                accountHolder: payload.accountHolder.trim(),
+                accountNumber: payload.accountNumber.trim(),
+                ifscCode: payload.ifscCode ? payload.ifscCode.trim().toUpperCase() : null,
+                branchName: payload.branchName ? payload.branchName.trim() : null,
+                storeId: store ? store.id : null,
+                isActive: payload.isActive !== false,
+                createdById: user.id
+            },
+            include: {
+                store: { select: { id: true, name: true, shop_id: true } },
+                createdBy: { select: { id: true, name: true } }
+            }
+        });
+
+        await tx.audit.create({
+            data: {
+                entityType: 'BankAccount',
+                entityId: bank.id,
+                action: 'CREATE_BANK_ACCOUNT',
+                changes: {
+                    bankName: bank.bankName,
+                    accountHolder: bank.accountHolder,
+                    accountNumber: bank.accountNumber,
+                    ifscCode: bank.ifscCode,
+                    storeId: bank.storeId,
+                    createdByName: user.name || null,
+                    createdByRole: user.role || null
+                },
+                performedById: user.id
+            }
+        });
+
+        return bank;
+    });
+};
+
+const updateBankAccount = async (id, payload, user) => {
+    const existing = await prisma.bankAccount.findUnique({ where: { id } });
+    if (!existing) throw ApiError.notFound('Bank account not found');
+
+    let storeId = existing.storeId;
+    if (payload.storeId !== undefined) {
+        if (!payload.storeId) {
+            storeId = null;
+        } else {
+            const store = await requireStore(prisma, payload.storeId);
+            storeId = store.id;
+        }
+    }
+
+    return await prisma.$transaction(async (tx) => {
+        const updated = await tx.bankAccount.update({
+            where: { id },
+            data: {
+                ...(payload.bankName !== undefined ? { bankName: payload.bankName.trim() } : {}),
+                ...(payload.accountHolder !== undefined ? { accountHolder: payload.accountHolder.trim() } : {}),
+                ...(payload.accountNumber !== undefined ? { accountNumber: payload.accountNumber.trim() } : {}),
+                ...(payload.ifscCode !== undefined ? { ifscCode: payload.ifscCode ? payload.ifscCode.trim().toUpperCase() : null } : {}),
+                ...(payload.branchName !== undefined ? { branchName: payload.branchName ? payload.branchName.trim() : null } : {}),
+                ...(payload.storeId !== undefined ? { storeId } : {}),
+                ...(payload.isActive !== undefined ? { isActive: Boolean(payload.isActive) } : {})
+            },
+            include: {
+                store: { select: { id: true, name: true, shop_id: true } },
+                createdBy: { select: { id: true, name: true } }
+            }
+        });
+
+        await tx.audit.create({
+            data: {
+                entityType: 'BankAccount',
+                entityId: updated.id,
+                action: 'UPDATE_BANK_ACCOUNT',
+                changes: { before: existing, after: updated },
+                performedById: user.id
+            }
+        });
+
+        return updated;
+    });
+};
+
+/**
+ * Cash-to-Bank Drop (Employee / Manager / Admin / SuperAdmin)
+ * Auto-fetches live in-hand cash, validates drop <= available, deducts from store cash, and logs full audit.
+ */
+const createBankCashDrop = async (payload, user, headerShopId) => {
+    const store = await requireStore(prisma, payload.storeId || headerShopId);
+    const bounds = getISTDateBounds(payload.date);
+
+    const reg = await prisma.dailyCashRegister.findUnique({
+        where: { storeId_businessDate: { storeId: store.id, businessDate: bounds.dbDateStart } }
+    });
+    if (reg?.status === 'CLOSED') {
+        throw ApiError.badRequest(`Cash register for ${bounds.startStr} is CLOSED. Reopen before recording a bank drop.`);
+    }
+
+    const bank = await prisma.bankAccount.findUnique({ where: { id: payload.bankAccountId } });
+    if (!bank) throw ApiError.notFound('Selected bank account not found.');
+    if (!bank.isActive) throw ApiError.badRequest('Selected bank account is inactive.');
+    if (bank.storeId && bank.storeId !== store.id) {
+        throw ApiError.badRequest('Selected bank account belongs to another branch.');
+    }
+
+    const liveSummary = await getCashFlowSummary({ storeId: store.id, date: bounds.startStr });
+    const cashBeforeDrop = round2(liveSummary.inHandCash.expectedCashInHand);
+    const dropAmount = round2(payload.amount);
+    if (dropAmount <= 0) {
+        throw ApiError.badRequest('Bank drop amount must be greater than 0.');
+    }
+    if (dropAmount > cashBeforeDrop) {
+        throw ApiError.badRequest(`Bank drop (₹${dropAmount}) cannot exceed available in-hand store cash (₹${cashBeforeDrop}).`);
+    }
+    const remainingCashInStore = round2(cashBeforeDrop - dropAmount);
+
+    return await prisma.$transaction(async (tx) => {
+        const drop = await tx.bankCashDrop.create({
+            data: {
+                storeId: store.id,
+                bankAccountId: bank.id,
+                dropDate: bounds.dbDateStart,
+                amount: dropAmount,
+                cashBeforeDrop,
+                remainingCashInStore,
+                referenceNo: payload.referenceNo || null,
+                notes: payload.notes || null,
+                performedById: user.id
+            },
+            include: {
+                bankAccount: { select: { id: true, bankName: true, accountNumber: true, accountHolder: true, ifscCode: true } },
+                store: { select: { id: true, name: true, shop_id: true } },
+                performedBy: { select: { id: true, name: true, role: true } }
+            }
+        });
+
+        await tx.cashbook.create({
+            data: {
+                storeId: store.id,
+                date: bounds.dbDateStart,
+                type: 'cash_out',
+                amount: dropAmount,
+                source: 'bank_drop',
+                referenceId: drop.id,
+                notes: `Bank Drop to ${bank.bankName} (${bank.accountNumber})${payload.notes ? ` - ${payload.notes}` : ''}`,
+                performedById: user.id
+            }
+        });
+
+        await tx.audit.create({
+            data: {
+                entityType: 'BankCashDrop',
+                entityId: drop.id,
+                action: 'CASH_BANK_DROP',
+                changes: {
+                    storeId: store.id,
+                    storeName: store.name,
+                    businessDate: bounds.startStr,
+                    bankAccountId: bank.id,
+                    bankName: bank.bankName,
+                    accountNumber: bank.accountNumber,
+                    cashBeforeDrop,
+                    dropAmount,
+                    remainingCashInStore,
+                    referenceNo: payload.referenceNo || null,
+                    notes: payload.notes || null,
+                    performedById: user.id,
+                    performedByName: user.name || null,
+                    performedByRole: user.role || null
+                },
+                performedById: user.id
+            }
+        });
+
+        return {
+            ...drop,
+            amount: Number(drop.amount),
+            cashBeforeDrop: Number(drop.cashBeforeDrop),
+            remainingCashInStore: Number(drop.remainingCashInStore)
+        };
+    });
+};
+
 module.exports = {
     getCashFlowSummary,
     getCashFlowReport,
@@ -1118,5 +1368,9 @@ module.exports = {
     deleteDailyExpense,
     recordCashMovement,
     getSettlementReport,
-    recordSettlement
+    recordSettlement,
+    listBankAccounts,
+    createBankAccount,
+    updateBankAccount,
+    createBankCashDrop
 };
