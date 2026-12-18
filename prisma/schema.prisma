@@ -86,6 +86,8 @@ model User {
   cashRegistersOpened    DailyCashRegister[] @relation("CashRegisterOpener")
   cashRegistersClosed    DailyCashRegister[] @relation("CashRegisterCloser")
   settlementsRecorded    SettlementRecord[]  @relation("SettlementSettler")
+  bankAccountsCreated    BankAccount[]       @relation("BankAccountCreator")
+  bankCashDropsPerformed BankCashDrop[]      @relation("BankCashDropPerformer")
 }
 
 model Address {
@@ -286,6 +288,8 @@ model Store {
   salesReturnsProcessed SalesReturn[] @relation("ReturnProcessedStore")
   dailyCashRegisters    DailyCashRegister[]
   settlementRecords     SettlementRecord[]
+  bankAccounts          BankAccount[]
+  bankCashDrops         BankCashDrop[]
 }
 
 // ---------------------------------------------------------
@@ -1154,4 +1158,45 @@ model SettlementRecord {
   settledBy User  @relation("SettlementSettler", fields: [settledById], references: [id])
 
   @@index([storeId, settlementDate, channel])
+}
+
+model BankAccount {
+  id            String   @id @default(uuid())
+  bankName      String
+  accountHolder String
+  accountNumber String
+  ifscCode      String?
+  branchName    String?
+  storeId       String?  // null = available for all branches
+  isActive      Boolean  @default(true)
+  createdById   String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  store     Store?         @relation(fields: [storeId], references: [id])
+  createdBy User           @relation("BankAccountCreator", fields: [createdById], references: [id])
+  cashDrops BankCashDrop[]
+
+  @@index([storeId, isActive])
+}
+
+model BankCashDrop {
+  id                   String   @id @default(uuid())
+  storeId              String
+  bankAccountId        String
+  dropDate             DateTime @db.Date
+  amount               Decimal  @db.Decimal(20, 2)
+  cashBeforeDrop       Decimal  @db.Decimal(20, 2)
+  remainingCashInStore Decimal  @db.Decimal(20, 2)
+  referenceNo          String?
+  notes                String?
+  performedById        String
+  createdAt            DateTime @default(now())
+
+  store       Store       @relation(fields: [storeId], references: [id])
+  bankAccount BankAccount @relation(fields: [bankAccountId], references: [id])
+  performedBy User        @relation("BankCashDropPerformer", fields: [performedById], references: [id])
+
+  @@index([storeId, dropDate])
+  @@index([bankAccountId, dropDate])
 }
