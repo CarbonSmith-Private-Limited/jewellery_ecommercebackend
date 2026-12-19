@@ -821,7 +821,48 @@ const deleteOrder = async (orderId, adminId) => {
     include: { items: true }
   });
 
-  const restoreCreditMemos = async (notes) => {
+  const restoreCreditMemos = async (posOrderId, notes) => {
+    // 1. Prefer relational CreditMemoRedemption records so already-reversed orders cannot double-restore!
+    const appliedReds = await prisma.creditMemoRedemption.findMany({
+      where: { posOrderId, status: 'APPLIED' }
+    });
+    if (appliedReds.length > 0) {
+      for (const red of appliedReds) {
+        const memo = await prisma.creditMemo.findUnique({ where: { id: red.creditMemoId } });
+        if (!memo) continue;
+        const maxBal = Number(memo.originalAmount || 0);
+        const nextBalance = Math.min(maxBal, Number((Number(memo.balance || 0) + Number(red.redeemedAmount || 0)).toFixed(2)));
+        const nextGrams = memo.remainingGrams !== null
+          ? Math.min(Number(memo.lockedGrams || maxBal), Number((Number(memo.remainingGrams || 0) + Number(red.consumedGrams || 0)).toFixed(4)))
+          : null;
+        const nextPure = memo.remainingPureGrams !== null
+          ? Math.min(Number(memo.lockedPureGrams || 999999), Number((Number(memo.remainingPureGrams || 0) + Number(red.consumedPureGrams || 0)).toFixed(4)))
+          : null;
+        await prisma.creditMemo.update({
+          where: { id: memo.id },
+          data: {
+            balance: nextBalance,
+            remainingGrams: nextGrams,
+            remainingPureGrams: nextPure,
+            status: nextBalance > 0 ? 'active' : memo.status
+          }
+        });
+        await prisma.creditMemoRedemption.update({
+          where: { id: red.id },
+          data: { status: 'REVERSED' }
+        });
+        logger.info(`Restored ₹${red.redeemedAmount} (capped at ₹${maxBal}) to Credit Memo ${memo.memoId} from deleted order ${posOrderId}`);
+      }
+      return;
+    }
+
+    // If order already has REVERSED redemptions, do NOT restore again via notes!
+    const reversedCount = await prisma.creditMemoRedemption.count({
+      where: { posOrderId, status: 'REVERSED' }
+    });
+    if (reversedCount > 0) return;
+
+    // 2. Legacy notes fallback (always capped at originalAmount)
     if (notes && notes.includes('PAYMENT_REF:credit_memo:')) {
       const notesArray = notes.split('||');
       for (const note of notesArray) {
@@ -833,11 +874,13 @@ const deleteOrder = async (orderId, adminId) => {
             if (memoId && !isNaN(amount)) {
               const memo = await prisma.creditMemo.findFirst({ where: { memoId } });
               if (memo) {
+                const maxBal = Number(memo.originalAmount || 0);
+                const nextBalance = Math.min(maxBal, Number((Number(memo.balance || 0) + amount).toFixed(2)));
                 await prisma.creditMemo.update({
                   where: { id: memo.id },
-                  data: { balance: Number(memo.balance) + amount, status: 'active' }
+                  data: { balance: nextBalance, status: nextBalance > 0 ? 'active' : memo.status }
                 });
-                logger.info(`Restored ₹${amount} to Credit Memo ${memoId} from deleted order ${orderId}`);
+                logger.info(`Restored ₹${amount} (capped at ₹${maxBal}) to Credit Memo ${memoId} from deleted order ${posOrderId}`);
               }
             }
           }
@@ -847,7 +890,7 @@ const deleteOrder = async (orderId, adminId) => {
   };
 
   if (order) {
-    await restoreCreditMemos(order.notes);
+    await restoreCreditMemos(order.id, order.notes);
     for (const item of order.items) {
       if (item.productId) {
         try {
@@ -877,7 +920,7 @@ const deleteOrder = async (orderId, adminId) => {
     if (posOrderService.reverseCreditMemoRedemptionsForOrder) {
       await posOrderService.reverseCreditMemoRedemptionsForOrder(orderId, 1);
     }
-    await restoreCreditMemos(posOrder.notes);
+    await restoreCreditMemos(posOrder.id, posOrder.notes);
     for (const item of posOrder.items) {
       if (item.productId) {
         try {
