@@ -383,6 +383,11 @@ function createMemoryDB() {
                 if (o) Object.assign(o, data);
                 return o ? hydratePosOrder(o) : null;
             },
+            delete: async ({ where }) => {
+                const idx = db.posOrders.findIndex(x => matchWhere(x, where));
+                if (idx >= 0) return db.posOrders.splice(idx, 1)[0];
+                return null;
+            },
             aggregate: async ({ where }) => {
                 const rows = db.posOrders.filter(o => matchWhere(o, where));
                 return {
@@ -405,13 +410,26 @@ function createMemoryDB() {
                     else it[k] = v;
                 }
                 return it;
+            },
+            deleteMany: async ({ where }) => {
+                db.posOrderItems = db.posOrderItems.filter(i => !matchWhere(i, where));
+                return { count: 1 };
             }
         },
         order: {
             findMany: async ({ where } = {}) => db.orders.filter(o => matchWhere(o, where)).map(hydrateOnlineOrder),
+            findUnique: async ({ where }) => {
+                const o = db.orders.find(x => matchWhere(x, where));
+                return o ? hydrateOnlineOrder(o) : null;
+            },
             findFirst: async ({ where }) => {
                 const o = db.orders.find(x => matchWhere(x, where));
                 return o ? hydrateOnlineOrder(o) : null;
+            },
+            delete: async ({ where }) => {
+                const idx = db.orders.findIndex(x => matchWhere(x, where));
+                if (idx >= 0) return db.orders.splice(idx, 1)[0];
+                return null;
             },
             update: async ({ where, data }) => {
                 const o = db.orders.find(x => matchWhere(x, where));
@@ -656,6 +674,15 @@ Module._load = function (request, parent, isMain) {
     }
     if (request.includes('utrValidator')) {
         return { validateAndCheckDuplicateUtr: async () => 'UTR123', findDuplicateUtr: async () => null };
+    }
+    if (request === 'csv-parser') {
+        return () => ({});
+    }
+    if (request === 'json2csv') {
+        return { Parser: class { parse() { return ''; } } };
+    }
+    if (request.includes('utils/logger')) {
+        return { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
     }
     if (request.includes('pricing.service')) {
         return {};
@@ -1897,4 +1924,56 @@ test('Advance Credit Memo Full Balance Deduction: CS-CM-006 (₹5,000 / 2.000g o
     assert.equal(overHoldCart.items[0].calculatedPrice.currentPurityRate, 5800);
     assert.equal(overHoldCart.items[0].calculatedPrice.metalValue, Number((2 * 12020 + 1 * 5800).toFixed(2)));
     assert.equal(overHoldCart.summary.goldLock.memos[0].consumedValue, 5000);
+});
+
+test('Admin deleteOrder Credit Memo Restore: No Double-Restore After Cancel & Strict originalAmount Cap', async () => {
+    const adminService = require('../modules/admin/admin.service');
+
+    // 1. Order redeems ₹5,000 from CS-CM-TEST-006 -> cancelled (restores ₹5,000) -> then deleted in Admin
+    const ord = await posOrderService.createOrder({
+        shop_id: 'CS-PUNE', customerId: 'cust-1', billedBy: 'staff-1',
+        subTotal: 20458.04, taxTotal: 613.74, grandTotal: 21071.78, skipCreditMemoOtp: true,
+        items: [{ product: 'prod-bali-148', quantity: 1, price: 21071.78, totalAmount: 21071.78 }],
+        payments: [
+            { method: 'credit_memo', referenceId: 'CS-CM-TEST-006', amount: 5000, consumedRefGrams: 1.48, goldCreditUsed: 3700, nonGoldCreditUsed: 1300 },
+            { method: 'cash', amount: 16071.78 }
+        ]
+    });
+    const memo = db.creditMemos.find(m => m.id === 'cm-test-006');
+    assert.equal(memo.balance, 0);
+
+    // Cancel first -> restores ₹5,000 & 2.000g, marks redemption REVERSED
+    await posOrderService.reverseCreditMemoRedemptionsForOrder(ord.id, 1);
+    assert.equal(memo.balance, 5000);
+
+    // Admin deletes the already-cancelled order -> MUST NOT double-restore to ₹10,000!
+    await adminService.deleteOrder(ord.id, 'mgr-1');
+    assert.equal(memo.balance, 5000);
+    assert.equal(memo.remainingGrams, 2);
+
+    // 2. Direct Admin delete of an active (un-cancelled) order -> restores ₹5,000 cleanly & marks REVERSED
+    const ord2 = await posOrderService.createOrder({
+        shop_id: 'CS-PUNE', customerId: 'cust-1', billedBy: 'staff-1',
+        subTotal: 20458.04, taxTotal: 613.74, grandTotal: 21071.78, skipCreditMemoOtp: true,
+        items: [{ product: 'prod-bali-148', quantity: 1, price: 21071.78, totalAmount: 21071.78 }],
+        payments: [
+            { method: 'credit_memo', referenceId: 'CS-CM-TEST-006', amount: 5000, consumedRefGrams: 1.48, goldCreditUsed: 3700, nonGoldCreditUsed: 1300 },
+            { method: 'cash', amount: 16071.78 }
+        ]
+    });
+    assert.equal(memo.balance, 0);
+    await adminService.deleteOrder(ord2.id, 'mgr-1');
+    assert.equal(memo.balance, 5000);
+    assert.equal(memo.remainingGrams, 2);
+    assert.equal(memo.status, 'active');
+
+    // 3. Legacy notes-only order (no CreditMemoRedemption rows) -> capped strictly at originalAmount (₹5,000)
+    db.posOrders.push({
+        id: 'pos-legacy-cap', orderNumber: 'CS-INV-LEG-1', storeId: 'store-pune',
+        customerId: 'cust-1', grandTotal: 21071.78, status: 'completed',
+        notes: 'PAYMENT_REF:credit_memo:CS-CM-TEST-006:5000',
+        createdAt: new Date(), updatedAt: new Date()
+    });
+    await adminService.deleteOrder('pos-legacy-cap', 'mgr-1');
+    assert.equal(memo.balance, 5000);
 });
