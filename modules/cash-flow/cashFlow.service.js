@@ -1258,6 +1258,46 @@ const updateBankAccount = async (id, payload, user) => {
     });
 };
 
+const deleteBankAccount = async (id, user) => {
+    const existing = await prisma.bankAccount.findUnique({ where: { id } });
+    if (!existing) throw ApiError.notFound('Bank account not found');
+
+    const dropCount = prisma.bankCashDrop?.count
+        ? await prisma.bankCashDrop.count({ where: { bankAccountId: id } })
+        : 0;
+
+    return await prisma.$transaction(async (tx) => {
+        if (dropCount > 0) {
+            const deactivated = await tx.bankAccount.update({
+                where: { id },
+                data: { isActive: false }
+            });
+            await tx.audit.create({
+                data: {
+                    entityType: 'BankAccount',
+                    entityId: id,
+                    action: 'DEACTIVATE_BANK_ACCOUNT',
+                    changes: { reason: 'Has existing bank cash drop history', dropCount, bankName: existing.bankName, accountNumber: existing.accountNumber },
+                    performedById: user.id
+                }
+            });
+            return { ...deactivated, softDeactivated: true };
+        }
+
+        await tx.bankAccount.delete({ where: { id } });
+        await tx.audit.create({
+            data: {
+                entityType: 'BankAccount',
+                entityId: id,
+                action: 'DELETE_BANK_ACCOUNT',
+                changes: { bankName: existing.bankName, accountHolder: existing.accountHolder, accountNumber: existing.accountNumber },
+                performedById: user.id
+            }
+        });
+        return { id, deleted: true, softDeactivated: false };
+    });
+};
+
 /**
  * Cash-to-Bank Drop (Employee / Manager / Admin / SuperAdmin)
  * Auto-fetches live in-hand cash, validates drop <= available, deducts from store cash, and logs full audit.
@@ -1372,5 +1412,6 @@ module.exports = {
     listBankAccounts,
     createBankAccount,
     updateBankAccount,
+    deleteBankAccount,
     createBankCashDrop
 };

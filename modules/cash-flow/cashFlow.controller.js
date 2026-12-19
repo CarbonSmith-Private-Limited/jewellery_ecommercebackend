@@ -100,6 +100,11 @@ const updateBank = asyncHandler(async (req, res) => {
     ApiResponse.success(bank, 'Bank account updated').send(res);
 });
 
+const deleteBank = asyncHandler(async (req, res) => {
+    const result = await cashFlowService.deleteBankAccount(req.params.id, req.user);
+    ApiResponse.success(result, result.softDeactivated ? 'Bank account has drop history and was deactivated' : 'Bank account deleted').send(res);
+});
+
 const createBankDrop = asyncHandler(async (req, res) => {
     const headerShopId = req.headers['x-shop-id'] || null;
     const drop = await cashFlowService.createBankCashDrop(req.body, req.user, headerShopId);
@@ -120,5 +125,6 @@ module.exports = {
     listBanks,
     createBank,
     updateBank,
+    deleteBank,
     createBankDrop
 };
