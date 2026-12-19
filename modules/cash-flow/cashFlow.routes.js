@@ -5,7 +5,15 @@ const validation = require('./cashFlow.validation');
 const { authenticate } = require('../../middlewares/auth.middleware');
 const { checkAnyPermission } = require('../../middlewares/rbac.middleware');
 const validate = require('../../middlewares/validate.middleware');
-const { PERMISSIONS } = require('../../utils/constants');
+const { PERMISSIONS, USER_ROLES } = require('../../utils/constants');
+const ApiError = require('../../utils/ApiError');
+
+const requireSuperAdmin = (req, res, next) => {
+    if (!req.user || req.user.role !== USER_ROLES.SUPER_ADMIN) {
+        return next(ApiError.forbidden('Only Super Admin can add, edit, or remove bank accounts.'));
+    }
+    return next();
+};
 
 router.use(authenticate);
 
@@ -27,10 +35,11 @@ router.post('/movements', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIO
 router.get('/settlements/:channel', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.VIEW_STORE_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS]), controller.getSettlement);
 router.post('/settlements', checkAnyPermission([PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS]), validate(validation.recordSettlement), controller.recordSettlement);
 
-// Bank Master (Admin / SuperAdmin) & Cash-to-Bank Drops (Employee / Manager / Admin / SuperAdmin)
+// Bank Master (Read: Staff/Admin/SuperAdmin; Add/Edit/Remove: SUPER_ADMIN ONLY) & Cash-to-Bank Drops
 router.get('/banks', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.VIEW_STORE_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS, PERMISSIONS.CONFIGURE_GLOBAL_SETTINGS]), controller.listBanks);
-router.post('/banks', checkAnyPermission([PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.CONFIGURE_GLOBAL_SETTINGS, PERMISSIONS.VIEW_GLOBAL_REPORTS]), validate(validation.createBankAccount), controller.createBank);
-router.patch('/banks/:id', checkAnyPermission([PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.CONFIGURE_GLOBAL_SETTINGS, PERMISSIONS.VIEW_GLOBAL_REPORTS]), validate(validation.updateBankAccount), controller.updateBank);
+router.post('/banks', requireSuperAdmin, validate(validation.createBankAccount), controller.createBank);
+router.patch('/banks/:id', requireSuperAdmin, validate(validation.updateBankAccount), controller.updateBank);
+router.delete('/banks/:id', requireSuperAdmin, controller.deleteBank);
 router.post('/bank-drops', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.VIEW_STORE_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS]), validate(validation.createBankCashDrop), controller.createBankDrop);
 
 module.exports = router;
