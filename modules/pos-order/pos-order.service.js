@@ -258,6 +258,9 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             const totalAccum = toDecimal(s.accumulatedGrams || 0);
             const alreadyRedeemed = toDecimal(s.redeemedGrams || 0);
             const availableGrams = s.remainingGrams != null ? toDecimal(s.remainingGrams) : Decimal.max(0, totalAccum.minus(alreadyRedeemed));
+            const weightedAverageRate = (s.weightedAverageRate && Number(s.weightedAverageRate) > 0)
+                ? toDecimal(s.weightedAverageRate)
+                : (totalAccum.gt(0) && totalPaid.gt(0) ? totalPaid.dividedBy(totalAccum) : new Decimal(0));
 
             activeSchemes.push({
                 id: s.id,
@@ -267,6 +270,7 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
                 refKarat: toDecimal(parseKarat(s.purity || '22K')),
                 initialGrams: availableGrams,
                 availableGrams: new Decimal(availableGrams),
+                weightedAverageRate,
                 consumedGrams: new Decimal(0),
                 consumedValue: new Decimal(0),
                 daysSinceEnrollment,
@@ -549,8 +553,10 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             rateUsed = 0;
         }
 
-        // Apply Gold Scheme: Deduct saved gold weight directly, charge rest gold at today's rate
+        // Apply Gold Scheme: Hold Gold @ Avg Scheme Rate + Rest Gold @ Today's Rate
+        // (GST is charged on complete Metal + Stone + Making; ONLY Making Charge Discount is deducted AFTER GST)
         let schemeGoldDeductedGrams = new Decimal(0);
+        let schemeHoldGoldValue = new Decimal(0);
         let schemeItemBreakdown = [];
 
         if (isGoldMetal && activeSchemes.some(s => s.schemeType === 'GOLD' && s.availableGrams.gt(0)) && remainingProductGrams.gt(0)) {
@@ -570,8 +576,12 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
                 schemeGoldDeductedGrams = schemeGoldDeductedGrams.plus(applyGrams);
                 itemWeightNeeded = Decimal.max(0, itemWeightNeeded.minus(applyGrams));
 
-                const savedGoldValue = applyGrams.times(currentPurityRate);
-                sch.consumedValue = sch.consumedValue.plus(savedGoldValue);
+                const schAvgRate = (sch.weightedAverageRate && sch.weightedAverageRate.gt(0))
+                    ? sch.weightedAverageRate
+                    : currentPurityRate;
+                const holdGoldVal = applyGrams.times(schAvgRate);
+                schemeHoldGoldValue = schemeHoldGoldValue.plus(holdGoldVal);
+                sch.consumedValue = sch.consumedValue.plus(holdGoldVal);
 
                 schemeItemBreakdown.push({
                     schemeId: sch.schemeId,
@@ -579,22 +589,22 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
                     purity: sch.purity,
                     appliedProductGrams: Number(applyGrams.toFixed(6)),
                     consumedRefGrams: Number(refGramsConsumed.toFixed(6)),
-                    savedGoldValue: Number(savedGoldValue.toFixed(2)),
+                    averageRateApplied: Number(schAvgRate.toFixed(2)),
+                    holdGoldValue: Number(holdGoldVal.toFixed(2)),
+                    savedGoldValue: Number(holdGoldVal.toFixed(2)),
                     makingDiscountPercent: sch.makingDiscountPercent
                 });
             }
 
             remainingProductGrams = itemWeightNeeded; // Rest Gold
             remainingPortionValue = remainingProductGrams.times(currentPurityRate); // Rest Gold @ Today Rate
-            metalValue = lockedPortionValue.plus(remainingPortionValue);
+            metalValue = lockedPortionValue.plus(schemeHoldGoldValue).plus(remainingPortionValue);
 
-            const savedGoldSavings = schemeGoldDeductedGrams.times(currentPurityRate);
+            const savedGoldSavings = Decimal.max(0, schemeGoldDeductedGrams.times(currentPurityRate).minus(schemeHoldGoldValue));
             itemSavings = Decimal.max(0, itemSavings.plus(savedGoldSavings));
             totalCustomerSavings = totalCustomerSavings.plus(savedGoldSavings);
 
-            if (totalItemGoldWeight.gt(0)) {
-                rateUsed = Number(metalValue.dividedBy(totalItemGoldWeight).toFixed(2));
-            }
+            rateUsed = currentPurityRate.toNumber();
         }
 
         // 6. Calculate Making Charges & Apply Discount
@@ -630,7 +640,13 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
 
         let schemeMakingDiscountAmount = new Decimal(0);
         if (schemeMakingDiscountPercent > 0) {
-            schemeMakingDiscountAmount = makingValue.times(schemeMakingDiscountPercent).dividedBy(100);
+            if (schemeItemBreakdown.length > 0 && weightForMaking > 0) {
+                // Gold Scheme rule: deduct making charge discount ONLY on the hold gold weight portion
+                const holdWeightFraction = Decimal.min(1, schemeGoldDeductedGrams.dividedBy(weightForMaking));
+                schemeMakingDiscountAmount = makingValue.times(holdWeightFraction).times(schemeMakingDiscountPercent).dividedBy(100);
+            } else {
+                schemeMakingDiscountAmount = makingValue.times(schemeMakingDiscountPercent).dividedBy(100);
+            }
         }
 
         const manualDiscount = toDecimal(item.discount || 0);
@@ -640,15 +656,17 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             discountedMakingValue = Decimal.max(0, makingValue.minus(totalDiscountAmount));
         }
 
-        // 7. Subtotal
-        const subtotal = metalValue.plus(discountedMakingValue).plus(stoneValue);
-
-        // 8. GST (Flat 3% on Subtotal)
+        // 7-9. Subtotal, GST & Totals
+        const isGoldSchemeItem = schemeItemBreakdown.length > 0;
         const gstRate = toDecimal(productData.gstRate || 3);
+        const subtotal = isGoldSchemeItem
+            ? metalValue.plus(makingValue).plus(stoneValue)
+            : metalValue.plus(discountedMakingValue).plus(stoneValue);
         const gst = subtotal.times(gstRate).dividedBy(100);
-
-        // 9. Totals
-        const finalTotal = subtotal.plus(gst);
+        // For Gold Scheme ONLY: GST applies on complete price, and ONLY Making Charge Discount is deducted AFTER GST
+        const finalTotal = isGoldSchemeItem
+            ? Decimal.max(0, subtotal.plus(gst).minus(totalDiscountAmount))
+            : subtotal.plus(gst);
 
         const itemGross = metalValue.plus(makingValue).plus(stoneValue).times(qty);
         cartGrossSubtotal = cartGrossSubtotal.plus(itemGross);

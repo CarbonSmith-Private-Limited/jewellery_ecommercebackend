@@ -585,7 +585,15 @@ function createMemoryDB() {
         },
         goldBarSale: { findMany: async () => [], findFirst: async () => null },
         customOrder: { findMany: async () => [], findFirst: async () => null },
-        scheme: { findMany: async () => [], findUnique: async () => null, update: async () => ({}) }
+        scheme: {
+            findMany: async ({ where } = {}) => (db.schemes || []).filter(s => matchWhere(s, where)),
+            findUnique: async ({ where } = {}) => (db.schemes || []).find(s => matchWhere(s, where)) || null,
+            update: async ({ where, data }) => {
+                const s = (db.schemes || []).find(x => matchWhere(x, where));
+                if (s) Object.assign(s, data);
+                return s || {};
+            }
+        }
     };
 
     return { db, prismaMock };
@@ -1976,4 +1984,44 @@ test('Admin deleteOrder Credit Memo Restore: No Double-Restore After Cancel & St
     });
     await adminService.deleteOrder('pos-legacy-cap', 'mgr-1');
     assert.equal(memo.balance, 5000);
+});
+
+test('Gold Scheme Redemption: Hold Gold @ Avg Rate + Rest Gold @ Today Rate, GST on Complete Price, ONLY Making Discount Deducted AFTER GST (Normal Billing Untouched)', async () => {
+    // Seed a matured 22K Gold Scheme: 5.000g accumulated @ avg rate ₹7,000/g (₹35,000 paid)
+    db.schemes = db.schemes || [];
+    db.schemes.push({
+        id: 'sch-post-gst-1', schemeId: 'CS-SCH-PGST-1', customerId: 'cust-1', shopId: 'CS-PUNE',
+        schemeType: 'GOLD', purity: '22K', status: 'matured',
+        monthlyInstallment: 3500, totalMonths: 10, totalPaid: 35000,
+        accumulatedGrams: 5.0, remainingGrams: 5.0, weightedAverageRate: 7000,
+        startDate: new Date(Date.now() - 340 * 24 * 60 * 60 * 1000),
+        notes: JSON.stringify({ goldMakingDiscountFull: 100 }),
+        createdAt: new Date(Date.now() - 340 * 24 * 60 * 60 * 1000)
+    });
+
+    // 1. Gold Scheme on 12g 22K Necklace (SKU-NEW-22K, today's rate ₹5,800/g, making ₹500/g on gross 12g = ₹6,000)
+    const schCart = await posOrderService.calculateCartPrice([{ sku: 'SKU-NEW-22K', quantity: 1 }], 'CS-PUNE', null, null, ['CS-SCH-PGST-1']);
+    const cp = schCart.items[0].calculatedPrice;
+    const expectedHoldVal = 5 * 7000; // 35,000
+    const expectedRestVal = 7 * 5800; // 40,600
+    const expectedMetal = expectedHoldVal + expectedRestVal; // 75,600
+    const expectedMaking = 12 * 500; // 6,000 (on gross weight)
+    const expectedSubtotal = expectedMetal + expectedMaking; // 81,600
+    const expectedGst = Number((expectedSubtotal * 0.03).toFixed(2)); // 2,448.00
+    const expectedHoldMakingDiscount = Number(((5 / 12) * expectedMaking).toFixed(2)); // 2,500.00 (5g hold gold ONLY)
+    const expectedFinal = Number((expectedSubtotal + expectedGst - expectedHoldMakingDiscount).toFixed(2)); // 81,548.00
+
+    assert.equal(cp.metalValue, expectedMetal);
+    assert.equal(cp.makingCharge, expectedMaking);
+    assert.equal(cp.discountAmount, expectedHoldMakingDiscount);
+    assert.equal(cp.subtotal, expectedSubtotal);
+    assert.equal(cp.gst, expectedGst);
+    assert.equal(cp.finalTotal, expectedFinal);
+    assert.equal(cp.rateUsed, cp.currentPurityRate); // no blended rate!
+
+    // 2. Normal billing on same SKU-NEW-22K stays 100% untouched
+    const normalCart = await posOrderService.calculateCartPrice([{ sku: 'SKU-NEW-22K', quantity: 1 }], 'CS-PUNE');
+    const ncp = normalCart.items[0].calculatedPrice;
+    assert.equal(ncp.metalValue, Number((12 * ncp.currentPurityRate).toFixed(2)));
+    assert.equal(ncp.finalTotal, Number((ncp.subtotal + ncp.gst).toFixed(2)));
 });
