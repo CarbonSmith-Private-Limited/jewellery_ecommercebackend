@@ -54,6 +54,23 @@ const createExpense = asyncHandler(async (req, res) => {
     ApiResponse.created(exp, 'Daily expense recorded').send(res);
 });
 
+const updateExpense = asyncHandler(async (req, res) => {
+    const exp = await cashFlowService.updateDailyExpense(req.params.id, req.body, req.user);
+    ApiResponse.success(exp, 'Expense updated').send(res);
+});
+
+const getAuditLogs = asyncHandler(async (req, res) => {
+    const storeId = req.query.storeId || req.headers['x-shop-id'] || null;
+    const logs = await cashFlowService.getCashFlowAuditLogs({
+        storeId,
+        startDate: req.query.startDate || req.query.date || null,
+        endDate: req.query.endDate || req.query.date || null,
+        entityType: req.query.entityType || null,
+        limit: req.query.limit || 200
+    }, req.user);
+    ApiResponse.success(logs, 'Cash flow audit logs fetched').send(res);
+});
+
 const deleteExpense = asyncHandler(async (req, res) => {
     const resDel = await cashFlowService.deleteDailyExpense(req.params.id, req.user);
     ApiResponse.success(resDel, 'Expense deleted').send(res);
@@ -118,7 +135,9 @@ module.exports = {
     closeRegister,
     reopenRegister,
     createExpense,
+    updateExpense,
     deleteExpense,
+    getAuditLogs,
     recordMovement,
     getSettlement,
     recordSettlement,

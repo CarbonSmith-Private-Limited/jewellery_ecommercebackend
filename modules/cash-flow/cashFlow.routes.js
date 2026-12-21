@@ -28,8 +28,12 @@ router.post('/reopen', checkAnyPermission([PERMISSIONS.VIEW_FINANCIAL_REPORTS, P
 
 // Daily Expenses & Cash Drawer Movements
 router.post('/expenses', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS]), validate(validation.createExpense), controller.createExpense);
+router.patch('/expenses/:id', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.POS_OVERRIDE_BILL, PERMISSIONS.POS_VIEW_CASH_REPORTS]), validate(validation.updateExpense), controller.updateExpense);
 router.delete('/expenses/:id', checkAnyPermission([PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.POS_OVERRIDE_BILL, PERMISSIONS.POS_VIEW_CASH_REPORTS]), controller.deleteExpense);
 router.post('/movements', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS]), validate(validation.cashMovement), controller.recordMovement);
+
+// Cash Flow Audit Trail (Super Admin: ALL stores; Store Manager: own store only)
+router.get('/audit', checkAnyPermission([PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.VIEW_STORE_REPORTS, PERMISSIONS.POS_OVERRIDE_BILL, PERMISSIONS.POS_VIEW_CASH_REPORTS]), controller.getAuditLogs);
 
 // Settlement Reports (card, upi, amex, old_gold) & Settlement Reconciliation
 router.get('/settlements/:channel', checkAnyPermission([PERMISSIONS.POS_BILLING, PERMISSIONS.VIEW_FINANCIAL_REPORTS, PERMISSIONS.VIEW_STORE_REPORTS, PERMISSIONS.POS_VIEW_CASH_REPORTS]), controller.getSettlement);
