@@ -40,6 +40,16 @@ const createExpense = {
     })
 };
 
+const updateExpense = {
+    body: Joi.object({
+        category: Joi.string().min(2).max(50).optional(),
+        amount: Joi.number().positive().optional(),
+        paymentMethod: Joi.string().valid('cash', 'upi', 'bank', 'card').optional(),
+        referenceNo: Joi.string().allow('', null).max(100).optional(),
+        notes: Joi.string().allow('', null).max(500).optional()
+    }).min(1)
+};
+
 const cashMovement = {
     body: Joi.object({
         storeId: Joi.string().allow('', null).optional(),
@@ -105,6 +115,7 @@ module.exports = {
     closeCashRegister,
     reopenCashRegister,
     createExpense,
+    updateExpense,
     cashMovement,
     recordSettlement,
     createBankAccount,

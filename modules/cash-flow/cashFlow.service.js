@@ -866,6 +866,119 @@ const createDailyExpense = async (payload, user, headerShopId) => {
     });
 };
 
+const updateDailyExpense = async (expenseId, payload, user) => {
+    const existing = await prisma.expense.findUnique({ where: { id: expenseId } });
+    if (!existing) throw ApiError.notFound('Expense not found');
+
+    const reg = await prisma.dailyCashRegister.findUnique({
+        where: { storeId_businessDate: { storeId: existing.storeId, businessDate: existing.date } }
+    });
+    if (reg && reg.status === 'CLOSED') {
+        throw ApiError.badRequest('Cannot edit expense for a CLOSED business date. Reopen the register first.');
+    }
+
+    const newCategory = payload.category !== undefined ? payload.category : existing.category;
+    const newAmount = payload.amount !== undefined ? round2(payload.amount) : round2(existing.amount);
+    const newPaymentMethod = payload.paymentMethod !== undefined
+        ? String(payload.paymentMethod).toLowerCase()
+        : String(existing.paymentMethod || 'cash').toLowerCase();
+    const newReferenceNo = payload.referenceNo !== undefined ? (payload.referenceNo || null) : existing.referenceNo;
+    const newNotes = payload.notes !== undefined ? (payload.notes || null) : existing.notes;
+
+    return await prisma.$transaction(async (tx) => {
+        const updated = await tx.expense.update({
+            where: { id: expenseId },
+            data: {
+                category: newCategory,
+                amount: newAmount,
+                paymentMethod: newPaymentMethod,
+                referenceNo: newReferenceNo,
+                notes: newNotes
+            },
+            include: { performedBy: { select: { id: true, name: true } } }
+        });
+
+        // Keep Cashbook perfectly in sync with edited expense
+        await tx.cashbook.deleteMany({ where: { referenceId: expenseId, source: 'expense_cash' } });
+        if (newPaymentMethod === 'cash') {
+            await tx.cashbook.create({
+                data: {
+                    storeId: existing.storeId,
+                    date: existing.date,
+                    type: 'cash_out',
+                    amount: newAmount,
+                    source: 'expense_cash',
+                    referenceId: expenseId,
+                    notes: `${newCategory}: ${newNotes || 'Daily expense'}`,
+                    performedById: user.id
+                }
+            });
+        }
+
+        await tx.audit.create({
+            data: {
+                entityType: 'Expense',
+                entityId: expenseId,
+                action: 'UPDATE',
+                changes: {
+                    storeId: existing.storeId,
+                    before: {
+                        category: existing.category,
+                        amount: Number(existing.amount),
+                        paymentMethod: existing.paymentMethod,
+                        referenceNo: existing.referenceNo,
+                        notes: existing.notes
+                    },
+                    after: {
+                        category: newCategory,
+                        amount: newAmount,
+                        paymentMethod: newPaymentMethod,
+                        referenceNo: newReferenceNo,
+                        notes: newNotes
+                    }
+                },
+                performedById: user.id
+            }
+        });
+
+        return updated;
+    });
+};
+
+const getCashFlowAuditLogs = async ({ storeId = null, startDate = null, endDate = null, entityType = null, limit = 200 } = {}, user) => {
+    const isSuperAdmin = user && String(user.role || '').toUpperCase() === 'SUPER_ADMIN';
+    const effectiveStoreId = isSuperAdmin ? (storeId || null) : (user?.storeId || storeId || null);
+
+    const cashFlowEntities = ['DailyCashRegister', 'Expense', 'Cashbook', 'BankAccount', 'BankCashDrop', 'SettlementBatch'];
+    const where = {
+        entityType: entityType && cashFlowEntities.includes(entityType)
+            ? entityType
+            : { in: cashFlowEntities }
+    };
+
+    if (startDate || endDate) {
+        const bounds = getISTDateBounds(startDate || endDate, endDate || startDate);
+        where.createdAt = { gte: bounds.startUtc, lte: bounds.endUtc };
+    }
+
+    const logs = await prisma.audit.findMany({
+        where,
+        include: { performedBy: { select: { id: true, name: true, role: true, email: true, storeId: true } } },
+        orderBy: { createdAt: 'desc' },
+        take: Math.min(500, Math.max(1, Number(limit) || 200))
+    });
+
+    const filtered = effectiveStoreId
+        ? logs.filter(l => {
+            const c = l.changes || {};
+            const logStoreId = c.storeId || c.after?.storeId || c.before?.storeId || l.performedBy?.storeId || null;
+            return logStoreId === effectiveStoreId;
+        })
+        : logs;
+
+    return filtered;
+};
+
 const deleteDailyExpense = async (expenseId, user) => {
     const expense = await prisma.expense.findUnique({ where: { id: expenseId } });
     if (!expense) throw ApiError.notFound('Expense not found');
@@ -1405,7 +1518,9 @@ module.exports = {
     closeCashRegister,
     reopenCashRegister,
     createDailyExpense,
+    updateDailyExpense,
     deleteDailyExpense,
+    getCashFlowAuditLogs,
     recordCashMovement,
     getSettlementReport,
     recordSettlement,
