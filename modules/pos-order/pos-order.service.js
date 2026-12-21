@@ -559,7 +559,7 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
         let schemeHoldGoldValue = new Decimal(0);
         let schemeItemBreakdown = [];
 
-        if (isGoldMetal && activeSchemes.some(s => s.schemeType === 'GOLD' && s.availableGrams.gt(0)) && remainingProductGrams.gt(0)) {
+        if (isGoldMetal && !hasDiamonds && activeSchemes.some(s => s.schemeType === 'GOLD' && s.availableGrams.gt(0)) && remainingProductGrams.gt(0)) {
             let itemWeightNeeded = new Decimal(remainingProductGrams);
 
             for (const sch of activeSchemes.filter(s => s.schemeType === 'GOLD')) {
@@ -604,7 +604,9 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             itemSavings = Decimal.max(0, itemSavings.plus(savedGoldSavings));
             totalCustomerSavings = totalCustomerSavings.plus(savedGoldSavings);
 
-            rateUsed = currentPurityRate.toNumber();
+            // Gold Scheme ONLY: displayed Metal Rate = (current rate + scheme avg rate) / 2
+            const avgDisplayRate = schemeItemBreakdown[0]?.averageRateApplied || currentPurityRate.toNumber();
+            rateUsed = Number(((currentPurityRate.toNumber() + avgDisplayRate) / 2).toFixed(2));
         }
 
         // 6. Calculate Making Charges & Apply Discount
@@ -663,9 +665,9 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             ? metalValue.plus(makingValue).plus(stoneValue)
             : metalValue.plus(discountedMakingValue).plus(stoneValue);
         const gst = subtotal.times(gstRate).dividedBy(100);
-        // For Gold Scheme ONLY: GST applies on complete price, and ONLY Making Charge Discount is deducted AFTER GST
+        // For Gold Scheme ONLY: GST applies on complete price, then deduct Hold Gold Making Discount AND Hold Gold Value (already paid)
         const finalTotal = isGoldSchemeItem
-            ? Decimal.max(0, subtotal.plus(gst).minus(totalDiscountAmount))
+            ? Decimal.max(0, subtotal.plus(gst).minus(totalDiscountAmount).minus(schemeHoldGoldValue))
             : subtotal.plus(gst);
 
         const itemGross = metalValue.plus(makingValue).plus(stoneValue).times(qty);
@@ -716,6 +718,7 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
                     savedGoldDeducted: Number(schemeGoldDeductedGrams.toFixed(6)),
                     restGoldWeight: Number(remainingProductGrams.toFixed(6)),
                     todayRate: Number(currentPurityRate.toFixed(2)),
+                    holdGoldValue: Number(schemeHoldGoldValue.toFixed(2)),
                     restGoldValue: Number(remainingPortionValue.toFixed(2)),
                     makingDiscountPercent: schemeMakingDiscountPercent,
                     savings: Number(schemeGoldDeductedGrams.times(currentPurityRate).toFixed(2))
@@ -733,6 +736,17 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
 
     const hasAnyDiamond = calculatedItems.some(ci => (ci.stoneDetails || []).some(s => String(s.stoneType || '').toLowerCase() === 'diamond') || Number(ci.calculatedPrice?.stoneValue || 0) > 0);
     const hasAnyGold = calculatedItems.some(ci => String(ci.metalDetails?.metalType || '').toLowerCase() === 'gold');
+    const hasAnyPureGold = calculatedItems.some(ci => {
+        const isDia = (ci.stoneDetails || []).some(s => String(s.stoneType || '').toLowerCase() === 'diamond') || Number(ci.calculatedPrice?.stoneValue || 0) > 0;
+        return String(ci.metalDetails?.metalType || '').toLowerCase() === 'gold' && !isDia;
+    });
+    const schemeWarnings = [];
+    if (activeSchemes.some(s => s.schemeType === 'GOLD') && hasAnyDiamond) {
+        schemeWarnings.push('Gold Scheme cannot be applied on Diamond products. Please select a Gold product or use a Diamond Scheme.');
+    }
+    if (activeSchemes.some(s => s.schemeType === 'DIAMOND') && hasAnyPureGold) {
+        schemeWarnings.push('Diamond Scheme cannot be applied on Gold products. Please select a Diamond product or use a Gold Scheme.');
+    }
 
     let totalAdvanceDeduction = new Decimal(0);
     for (const m of activeMemos) {
@@ -792,6 +806,7 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             subtotal: roundTo2(cartSubtotal.toNumber()),
             gst: roundTo2(cartGst.toNumber()),
             total: roundTo2(cartSubtotal.plus(cartGst).toNumber()),
+            schemeWarnings,
             goldLock: allResolvedMemos.length > 0 && allResolvedMemos.some(m => m.consumedGrams.gt(0) || m.initialGrams.gt(0) || (m.cashAdvanceDeducted && m.cashAdvanceDeducted.gt(0))) ? {
                 memoId: allResolvedMemos.map(m => m.memoId).join(', '),
                 referencePurity: allResolvedMemos[0]?.referencePurity || '22K',
