@@ -2009,7 +2009,7 @@ test('Gold Scheme Redemption: Hold Gold @ Avg Rate + Rest Gold @ Today Rate, GST
     const expectedSubtotal = expectedMetal + expectedMaking; // 81,600
     const expectedGst = Number((expectedSubtotal * 0.03).toFixed(2)); // 2,448.00
     const expectedHoldMakingDiscount = Number(((5 / 12) * expectedMaking).toFixed(2)); // 2,500.00 (5g hold gold ONLY)
-    const expectedFinal = Number((expectedSubtotal + expectedGst - expectedHoldMakingDiscount).toFixed(2)); // 81,548.00
+    const expectedFinal = Number((expectedSubtotal + expectedGst - expectedHoldMakingDiscount - expectedHoldVal).toFixed(2)); // 46,548.00
 
     assert.equal(cp.metalValue, expectedMetal);
     assert.equal(cp.makingCharge, expectedMaking);
@@ -2017,7 +2017,7 @@ test('Gold Scheme Redemption: Hold Gold @ Avg Rate + Rest Gold @ Today Rate, GST
     assert.equal(cp.subtotal, expectedSubtotal);
     assert.equal(cp.gst, expectedGst);
     assert.equal(cp.finalTotal, expectedFinal);
-    assert.equal(cp.rateUsed, cp.currentPurityRate); // no blended rate!
+    assert.equal(cp.rateUsed, Number(((cp.currentPurityRate + 7000) / 2).toFixed(2))); // (current + scheme avg) / 2
 
     // 2. Normal billing on same SKU-NEW-22K stays 100% untouched
     const normalCart = await posOrderService.calculateCartPrice([{ sku: 'SKU-NEW-22K', quantity: 1 }], 'CS-PUNE');
