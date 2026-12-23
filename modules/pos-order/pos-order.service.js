@@ -621,11 +621,13 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
         const makingPercentage = productData.makingPercentage ? Number(productData.makingPercentage) : 0;
 
         if (makingPercentage > 0 && rateUsed > 0) {
+            const makingBaseRate = schemeItemBreakdown.length > 0 ? currentPurityRate.toNumber() : rateUsed;
+            const makingBaseValue = schemeItemBreakdown.length > 0 ? currentPurityRate.times(weightForMaking) : metalValue;
             if (productData.makingChargeType === 'per_gram') {
-                makingCharges = roundTo2((makingPercentage / 100) * rateUsed);
+                makingCharges = roundTo2((makingPercentage / 100) * makingBaseRate);
                 makingValue = toDecimal(makingCharges).times(weightForMaking);
             } else {
-                makingValue = metalValue.times(makingPercentage).dividedBy(100);
+                makingValue = makingBaseValue.times(makingPercentage).dividedBy(100);
                 makingCharges = roundTo2(makingValue.toNumber());
             }
         } else if (productData.makingChargeType === 'per_gram') {
