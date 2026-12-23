@@ -604,8 +604,10 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             itemSavings = Decimal.max(0, itemSavings.plus(savedGoldSavings));
             totalCustomerSavings = totalCustomerSavings.plus(savedGoldSavings);
 
-            // Gold Scheme ONLY: displayed Metal Rate = (current rate + scheme avg rate) / 2
-            const avgDisplayRate = schemeItemBreakdown[0]?.averageRateApplied || currentPurityRate.toNumber();
+            // Gold Scheme ONLY: displayed Metal Rate = (current rate + weighted scheme avg rate) / 2
+            const avgDisplayRate = schemeGoldDeductedGrams.gt(0)
+                ? schemeHoldGoldValue.dividedBy(schemeGoldDeductedGrams).toNumber()
+                : (schemeItemBreakdown[0]?.averageRateApplied || currentPurityRate.toNumber());
             rateUsed = Number(((currentPurityRate.toNumber() + avgDisplayRate) / 2).toFixed(2));
         }
 
@@ -634,19 +636,25 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
         }
 
         let schemeMakingDiscountPercent = 0;
-        if (schemeItemBreakdown.length > 0) {
-            schemeMakingDiscountPercent = schemeItemBreakdown[0].makingDiscountPercent || 0;
+        let schemeMakingDiscountAmount = new Decimal(0);
+        if (schemeItemBreakdown.length > 0 && weightForMaking > 0) {
+            // Gold Scheme rule: compute making discount PER SCHEME on its own eligible hold gold weight fraction
+            for (const sb of schemeItemBreakdown) {
+                const sbPct = Number(sb.makingDiscountPercent || 0);
+                if (sbPct <= 0) continue;
+                const sbGrams = toDecimal(sb.appliedProductGrams || 0);
+                const sbFraction = Decimal.min(1, sbGrams.dividedBy(weightForMaking));
+                schemeMakingDiscountAmount = schemeMakingDiscountAmount.plus(
+                    makingValue.times(sbFraction).times(sbPct).dividedBy(100)
+                );
+            }
+            schemeMakingDiscountAmount = Decimal.min(makingValue, schemeMakingDiscountAmount);
+            schemeMakingDiscountPercent = schemeItemBreakdown.length === 1
+                ? (schemeItemBreakdown[0].makingDiscountPercent || 0)
+                : (makingValue.gt(0) ? Number(schemeMakingDiscountAmount.dividedBy(makingValue).times(100).toFixed(2)) : 0);
         } else if (hasDiamonds && activeSchemes.some(s => s.schemeType === 'DIAMOND' && s.diamondMakingDiscountPercent > 0)) {
             schemeMakingDiscountPercent = activeSchemes.find(s => s.schemeType === 'DIAMOND')?.diamondMakingDiscountPercent || 0;
-        }
-
-        let schemeMakingDiscountAmount = new Decimal(0);
-        if (schemeMakingDiscountPercent > 0) {
-            if (schemeItemBreakdown.length > 0 && weightForMaking > 0) {
-                // Gold Scheme rule: deduct making charge discount ONLY on the hold gold weight portion
-                const holdWeightFraction = Decimal.min(1, schemeGoldDeductedGrams.dividedBy(weightForMaking));
-                schemeMakingDiscountAmount = makingValue.times(holdWeightFraction).times(schemeMakingDiscountPercent).dividedBy(100);
-            } else {
+            if (schemeMakingDiscountPercent > 0) {
                 schemeMakingDiscountAmount = makingValue.times(schemeMakingDiscountPercent).dividedBy(100);
             }
         }
@@ -731,7 +739,7 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
     calculatedItems.sort((a, b) => a.originalIndex - b.originalIndex);
     calculatedItems.forEach(i => { delete i.originalIndex; });
 
-    const cartFinalTotal = cartSubtotal.plus(cartGst);
+    const cartFinalTotal = cartTotal;
     let remainingPayableForReturnMemos = new Decimal(cartFinalTotal);
 
     const hasAnyDiamond = calculatedItems.some(ci => (ci.stoneDetails || []).some(s => String(s.stoneType || '').toLowerCase() === 'diamond') || Number(ci.calculatedPrice?.stoneValue || 0) > 0);
