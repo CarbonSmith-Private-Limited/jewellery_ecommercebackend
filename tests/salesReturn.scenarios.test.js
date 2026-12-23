@@ -2017,7 +2017,7 @@ test('Gold Scheme Redemption: Hold Gold @ Avg Rate + Rest Gold @ Today Rate, GST
     assert.equal(cp.subtotal, expectedSubtotal);
     assert.equal(cp.gst, expectedGst);
     assert.equal(cp.finalTotal, expectedFinal);
-    assert.equal(cp.rateUsed, Number(((cp.currentPurityRate + 7000) / 2).toFixed(2))); // (current + scheme avg) / 2
+    assert.equal(cp.rateUsed, Number((expectedMetal / 12).toFixed(2))); // Total Metal Value / Total Metal Weight
 
     // 2. Normal billing on same SKU-NEW-22K stays 100% untouched
     const normalCart = await posOrderService.calculateCartPrice([{ sku: 'SKU-NEW-22K', quantity: 1 }], 'CS-PUNE');

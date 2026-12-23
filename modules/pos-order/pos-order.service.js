@@ -604,11 +604,10 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
             itemSavings = Decimal.max(0, itemSavings.plus(savedGoldSavings));
             totalCustomerSavings = totalCustomerSavings.plus(savedGoldSavings);
 
-            // Gold Scheme ONLY: displayed Metal Rate = (current rate + weighted scheme avg rate) / 2
-            const avgDisplayRate = schemeGoldDeductedGrams.gt(0)
-                ? schemeHoldGoldValue.dividedBy(schemeGoldDeductedGrams).toNumber()
-                : (schemeItemBreakdown[0]?.averageRateApplied || currentPurityRate.toNumber());
-            rateUsed = Number(((currentPurityRate.toNumber() + avgDisplayRate) / 2).toFixed(2));
+            // Gold Scheme ONLY: displayed Metal Rate = Total Metal Value / Total Metal Weight
+            rateUsed = totalItemGoldWeight.gt(0)
+                ? Number(metalValue.dividedBy(totalItemGoldWeight).toFixed(2))
+                : currentPurityRate.toNumber();
         }
 
         // 6. Calculate Making Charges & Apply Discount
