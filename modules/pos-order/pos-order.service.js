@@ -482,79 +482,8 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
         let itemSavings = new Decimal(0);
         const itemConsumedBreakdown = [];
 
-        // Apply Credit Memo allocation: Only 22K and below (22K -> 18K -> 14K); 24K is excluded
-        if (isGoldMetal && totalItemGoldWeight.gt(0) && prodKarat.lte(22) && activeMemos.some(m => m.availablePureGold && m.availablePureGold.gt(0))) {
-            let neededPureGold = new Decimal(pItem.productPureGoldReq);
-            let neededExactGrams = new Decimal(totalItemGoldWeight);
-            const upperProdPurity = String(productPurity || '').trim().toUpperCase();
-
-            for (const memo of activeMemos) {
-                // Unified Purity & 22K Normalization + 24K Pure Gold cross-purity logic for ADVANCE, GOLD_EXCHANGE & SALES_RETURN
-                if (memo.availablePureGold.lte(0) || neededPureGold.lte(0)) continue;
-
-                const fundPureGold = Decimal.min(memo.availablePureGold, neededPureGold);
-                if (fundPureGold.lte(0)) continue;
-
-                memo.availablePureGold = Decimal.max(0, memo.availablePureGold.minus(fundPureGold));
-                neededPureGold = Decimal.max(0, neededPureGold.minus(fundPureGold));
-
-                // Converted reference grams from this memo (22K benchmark for ADVANCE & SALES_RETURN):
-                const refGramsConsumed = Decimal.min(memo.availableGrams, fundPureGold.times(24).dividedBy(memo.refKarat));
-                memo.availableGrams = Decimal.max(0, memo.availableGrams.minus(refGramsConsumed));
-                if (memo.availableGrams.lte(0.0001)) {
-                    memo.availableGrams = new Decimal(0);
-                    memo.availablePureGold = new Decimal(0);
-                }
-                memo.consumedGrams = memo.consumedGrams.plus(refGramsConsumed);
-
-                // Converted product grams covered:
-                const applyGrams = fundPureGold.times(24).dividedBy(prodKarat);
-                neededExactGrams = Decimal.max(0, neededExactGrams.minus(applyGrams));
-
-                const memoPortionValue = refGramsConsumed.times(memo.lockedRate);
-                memo.consumedValue = memo.consumedValue.plus(memoPortionValue);
-
-                lockedPortionValue = lockedPortionValue.plus(memoPortionValue);
-                appliedProductGrams = appliedProductGrams.plus(applyGrams);
-
-                const effectiveKaratRate = Number((memo.lockedRate.times(prodKarat).dividedBy(memo.refKarat)).toFixed(2));
-
-                itemConsumedBreakdown.push({
-                    memoId: memo.memoId,
-                    referencePurity: memo.referencePurity,
-                    lockedRate: Number(memo.lockedRate.toFixed(2)),
-                    effectiveKaratRate: effectiveKaratRate,
-                    appliedProductGrams: Number(applyGrams.toFixed(6)),
-                    consumedRefGrams: Number(refGramsConsumed.toFixed(6)),
-                    portionValue: Number(memoPortionValue.toFixed(2))
-                });
-            }
-
-            remainingProductGrams = Decimal.max(0, totalItemGoldWeight.minus(appliedProductGrams));
-            remainingPortionValue = remainingProductGrams.times(currentPurityRate);
-            metalValue = lockedPortionValue.plus(remainingPortionValue);
-
-            const fullValueAtTodayRate = totalItemGoldWeight.times(currentPurityRate);
-            itemSavings = Decimal.max(0, fullValueAtTodayRate.minus(metalValue));
-            totalCustomerSavings = totalCustomerSavings.plus(itemSavings);
-            totalLockedGoldValue = totalLockedGoldValue.plus(lockedPortionValue);
-
-            rateUsed = totalItemGoldWeight.gt(0) 
-                ? Number(metalValue.dividedBy(totalItemGoldWeight).toFixed(2)) 
-                : currentPurityRate.toNumber();
-        } else if (isGoldMetal && totalItemGoldWeight.gt(0)) {
-            metalValue = totalItemGoldWeight.times(currentPurityRate);
-            remainingPortionValue = metalValue;
-            rateUsed = currentPurityRate.toNumber();
-        } else {
-            // Diamond-only or non-gold: metal value is 0!
-            metalValue = new Decimal(0);
-            remainingPortionValue = new Decimal(0);
-            rateUsed = 0;
-        }
-
-        // Apply Gold Scheme: Hold Gold @ Avg Scheme Rate + Rest Gold @ Today's Rate
-        // (GST is charged on complete Metal + Stone + Making; ONLY Making Charge Discount is deducted AFTER GST)
+        // 1. Apply Gold Scheme FIRST (before Credit Memo / Sales Return):
+        // Hold Gold @ Avg Scheme Rate; remaining weight goes to Credit Memo / Sales Return, then Today's Rate.
         let schemeGoldDeductedGrams = new Decimal(0);
         let schemeHoldGoldValue = new Decimal(0);
         let schemeItemBreakdown = [];
@@ -596,18 +525,79 @@ const calculateCartPrice = async (items, storeId, lockedGoldRate = null, creditM
                 });
             }
 
-            remainingProductGrams = itemWeightNeeded; // Rest Gold
-            remainingPortionValue = remainingProductGrams.times(currentPurityRate); // Rest Gold @ Today Rate
-            metalValue = lockedPortionValue.plus(schemeHoldGoldValue).plus(remainingPortionValue);
-
+            remainingProductGrams = itemWeightNeeded; // Remaining weight for Credit Memo / Today's Rate
             const savedGoldSavings = Decimal.max(0, schemeGoldDeductedGrams.times(currentPurityRate).minus(schemeHoldGoldValue));
             itemSavings = Decimal.max(0, itemSavings.plus(savedGoldSavings));
             totalCustomerSavings = totalCustomerSavings.plus(savedGoldSavings);
+        }
 
-            // Gold Scheme ONLY: displayed Metal Rate = Total Metal Value / Total Metal Weight
+        // 2. Apply Credit Memo / Sales Return allocation SECOND on remaining product gold weight (22K and below)
+        if (isGoldMetal && remainingProductGrams.gt(0) && prodKarat.lte(22) && activeMemos.some(m => m.availablePureGold && m.availablePureGold.gt(0))) {
+            let neededPureGold = remainingProductGrams.times(prodKarat).dividedBy(24);
+            let neededExactGrams = new Decimal(remainingProductGrams);
+
+            for (const memo of activeMemos) {
+                if (memo.availablePureGold.lte(0) || neededPureGold.lte(0)) continue;
+
+                const fundPureGold = Decimal.min(memo.availablePureGold, neededPureGold);
+                if (fundPureGold.lte(0)) continue;
+
+                memo.availablePureGold = Decimal.max(0, memo.availablePureGold.minus(fundPureGold));
+                neededPureGold = Decimal.max(0, neededPureGold.minus(fundPureGold));
+
+                const refGramsConsumed = Decimal.min(memo.availableGrams, fundPureGold.times(24).dividedBy(memo.refKarat));
+                memo.availableGrams = Decimal.max(0, memo.availableGrams.minus(refGramsConsumed));
+                if (memo.availableGrams.lte(0.0001)) {
+                    memo.availableGrams = new Decimal(0);
+                    memo.availablePureGold = new Decimal(0);
+                }
+                memo.consumedGrams = memo.consumedGrams.plus(refGramsConsumed);
+
+                const applyGrams = fundPureGold.times(24).dividedBy(prodKarat);
+                neededExactGrams = Decimal.max(0, neededExactGrams.minus(applyGrams));
+
+                const memoPortionValue = refGramsConsumed.times(memo.lockedRate);
+                memo.consumedValue = memo.consumedValue.plus(memoPortionValue);
+
+                lockedPortionValue = lockedPortionValue.plus(memoPortionValue);
+                appliedProductGrams = appliedProductGrams.plus(applyGrams);
+
+                const effectiveKaratRate = Number((memo.lockedRate.times(prodKarat).dividedBy(memo.refKarat)).toFixed(2));
+
+                itemConsumedBreakdown.push({
+                    memoId: memo.memoId,
+                    referencePurity: memo.referencePurity,
+                    lockedRate: Number(memo.lockedRate.toFixed(2)),
+                    effectiveKaratRate: effectiveKaratRate,
+                    appliedProductGrams: Number(applyGrams.toFixed(6)),
+                    consumedRefGrams: Number(refGramsConsumed.toFixed(6)),
+                    portionValue: Number(memoPortionValue.toFixed(2))
+                });
+            }
+
+            remainingProductGrams = Decimal.max(0, totalItemGoldWeight.minus(schemeGoldDeductedGrams).minus(appliedProductGrams));
+            remainingPortionValue = remainingProductGrams.times(currentPurityRate);
+            metalValue = lockedPortionValue.plus(schemeHoldGoldValue).plus(remainingPortionValue);
+
+            const memoSavings = Decimal.max(0, appliedProductGrams.times(currentPurityRate).minus(lockedPortionValue));
+            itemSavings = Decimal.max(0, itemSavings.plus(memoSavings));
+            totalCustomerSavings = totalCustomerSavings.plus(memoSavings);
+            totalLockedGoldValue = totalLockedGoldValue.plus(lockedPortionValue);
+
             rateUsed = totalItemGoldWeight.gt(0)
                 ? Number(metalValue.dividedBy(totalItemGoldWeight).toFixed(2))
                 : currentPurityRate.toNumber();
+        } else if (isGoldMetal && totalItemGoldWeight.gt(0)) {
+            remainingPortionValue = remainingProductGrams.times(currentPurityRate);
+            metalValue = lockedPortionValue.plus(schemeHoldGoldValue).plus(remainingPortionValue);
+            rateUsed = totalItemGoldWeight.gt(0)
+                ? Number(metalValue.dividedBy(totalItemGoldWeight).toFixed(2))
+                : currentPurityRate.toNumber();
+        } else {
+            // Diamond-only or non-gold: metal value is 0!
+            metalValue = new Decimal(0);
+            remainingPortionValue = new Decimal(0);
+            rateUsed = 0;
         }
 
         // 6. Calculate Making Charges & Apply Discount
